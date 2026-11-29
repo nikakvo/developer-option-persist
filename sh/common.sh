@@ -34,6 +34,8 @@ PID_FILE="$RUN_DIR/daemon.pid"
 WATCHER_PID_FILE="$RUN_DIR/watcher.pid"
 FIFO="$RUN_DIR/events"
 LOCK_DIR="$RUN_DIR/locks"
+# adb_enabled=usb: a computer was seen and the cable is still in (usb_cable).
+USB_LATCH="$RUN_DIR/usb-latch"
 CONFIG_LOCK="$LOCK_DIR/config"
 APPLY_LOCK="$LOCK_DIR/apply"
 # Config backups (Export / Import). Internal storage, so a file manager and a
@@ -59,10 +61,37 @@ PROP_DIR="/data/property"
 # kernel's uevent stream is far too busy (the display backlight alone sends
 # about 14 events per second), so the daemon reads these files with the
 # `read` builtin every USB_POLL seconds, and only while that mode is chosen.
-SYSFS_CLASS="/sys/class"
+SYSFS_CLASS="${DOP_SYSFS:-/sys/class}" # DOP_SYSFS: test harness only
 USB_PSY="$SYSFS_CLASS/power_supply/usb"
 UDC_DIR="$SYSFS_CLASS/udc"
 USB_POLL=3
+# A computer stays "connected" after the UDC drops to "not attached" this long.
+USB_LATCH_NA=10
+
+# Wireless debugging (adb_wifi_enabled=1). Android turns it off at every
+# reboot and network change, and asks on the phone before it allows it on a
+# network it does not trust yet. So the module turns it on only on a network
+# Android already trusts ("Always allow on this network"), and only after a
+# connect: at daemon start, when the Wi-Fi interface comes up, or when the
+# setting is chosen. An off on the same network (by the user or Android) is
+# left alone until the next connect. The interface state is read with the
+# `read` builtin every WIFI_POLL seconds, only while the setting is chosen.
+WIFI_IF=wlan0
+WIFI_POLL=10
+# Android's adb key store, which also holds the trusted networks (BSSIDs).
+ADB_KEYSTORE="${DOP_ADB_KEYSTORE:-/data/misc/adb/adb_temp_keys.xml}" # DOP_ADB_KEYSTORE: test harness only
+# WIFI_ARM: a connect happened and wireless debugging has not been on since.
+# WIFI_LEFT: network look-ups left for this connect (Wi-Fi may need a moment).
+# WIFI_TRIES: writes for this connect; Android turning it off twice is final.
+WIFI_ARM=1 WIFI_LEFT=3 WIFI_TRIES=0
+
+# Pairing a new computer needs Android's Wireless debugging screen, and that
+# screen closes itself while Developer Options are hidden. --wifi-pair shows
+# them, opens the screen, and holds them shown for PAIR_WINDOW seconds or
+# until the WebUI is back in front (--wifi-pair-done). The file holds
+# "<uptime until> <value before>".
+PAIR_FILE="$RUN_DIR/wifi-pair"
+PAIR_WINDOW=300
 PROP_FILE="$PROP_DIR/persistent_properties"
 
 LOG_MAX_BYTES=131072
@@ -71,8 +100,8 @@ LOG_KEEP_LINES=400
 CR=$(printf '\r')
 
 # ── Managed keys ──────────────────────────────────────────────────────────────
-BASE_KEYS="adb_enabled development_settings_enabled extended_power_menu adbinstall adbinput mock_location_app window_animation_scale transition_animation_scale animator_duration_scale stay_on_while_plugged_in verifier_verify_adb_installs phantom_process_killer"
-BASE_GLOBAL="adb_enabled development_settings_enabled window_animation_scale transition_animation_scale animator_duration_scale stay_on_while_plugged_in verifier_verify_adb_installs"
+BASE_KEYS="adb_enabled adb_wifi_enabled development_settings_enabled extended_power_menu adbinstall adbinput mock_location_app window_animation_scale transition_animation_scale animator_duration_scale stay_on_while_plugged_in verifier_verify_adb_installs phantom_process_killer"
+BASE_GLOBAL="adb_enabled adb_wifi_enabled development_settings_enabled window_animation_scale transition_animation_scale animator_duration_scale stay_on_while_plugged_in verifier_verify_adb_installs"
 BASE_SECURE="extended_power_menu"
 BASE_PROP="adbinstall adbinput phantom_process_killer"
 # KEYS* = the built-in keys plus the custom ones; load_custom rebuilds them.
@@ -103,7 +132,7 @@ META_KEYS="profile log_level engine"
 key_info() {
   TYPE=bool
   case "$1" in
-    adb_enabled | development_settings_enabled | verifier_verify_adb_installs)
+    adb_enabled | adb_wifi_enabled | development_settings_enabled | verifier_verify_adb_installs)
       KIND=global TARGET=$1 ;;
     window_animation_scale | transition_animation_scale | animator_duration_scale)
       KIND=global TARGET=$1 TYPE=anim ;;
@@ -216,6 +245,7 @@ key_type() {
 key_label() {
   case "$1" in
     adb_enabled) printf 'USB Debugging' ;;
+    adb_wifi_enabled) printf 'Wireless Debugging' ;;
     development_settings_enabled) printf 'Developer Options' ;;
     extended_power_menu) printf 'Extended Power Menu' ;;
     adbinstall) printf 'Install via USB' ;;
@@ -268,9 +298,17 @@ valid_value() {
 # in, also while USB debugging is off and no USB function is up yet; a wall
 # charger reports DCP / PD / PD_PPS. The USB controller (UDC) reads
 # "configured" once a computer has set the phone up as a USB device.
+#
+# A computer seen once stays "connected" (USB_LATCH) until the cable is out
+# (online 0) or the UDC has read "not attached" for USB_LATCH_NA seconds.
+# A laptop USB-C port with a PD contract reports [PD] like a charger, so
+# there only the UDC tells a computer, and every adb_enabled change makes
+# Android set the USB functions up again: the UDC drops to "not attached"
+# for a moment. Without the latch that moment read as "unplugged", adb went
+# off, the UDC came back, adb went on - a reconnect every two seconds.
 usb_cable() {
   CABLE=none
-  _uc_on="" _uc_t="" _uc_s=""
+  _uc_on="" _uc_t="" _uc_s="" _uc_seen=0 _uc_na=1 _uc_udc=0
   if [ -r "$USB_PSY/online" ]; then
     read -r _uc_on <"$USB_PSY/online" 2>/dev/null
     if [ -r "$USB_PSY/usb_type" ]; then
@@ -286,18 +324,137 @@ usb_cable() {
     CABLE=0
     if [ "$_uc_on" = 1 ]; then
       case "$_uc_t" in
-        *"[SDP]"* | *"[CDP]"* | SDP | CDP) CABLE=1 ;;
+        *"[SDP]"* | *"[CDP]"* | SDP | CDP) _uc_seen=1 ;;
       esac
     fi
   fi
   for _uc_f in "$UDC_DIR"/*/state; do
     [ -r "$_uc_f" ] || continue
     [ "$CABLE" = none ] && CABLE=0
+    _uc_udc=1
     read -r _uc_s <"$_uc_f" 2>/dev/null
-    [ "$_uc_s" = configured ] && CABLE=1
+    case "$_uc_s" in
+      configured) _uc_seen=1 ;;
+    esac
+    case "$_uc_s" in
+      "not attached" | '') ;;
+      *) _uc_na=0 ;;
+    esac
   done
-  unset _uc_on _uc_t _uc_s _uc_f
+  [ "$_uc_udc" -eq 1 ] || _uc_na=0
+  if [ "$CABLE" != none ]; then
+    _uc_l=""
+    [ -f "$USB_LATCH" ] && read -r _uc_l <"$USB_LATCH" 2>/dev/null
+    if [ "$_uc_seen" -eq 1 ]; then
+      CABLE=1
+      [ "$_uc_l" = on ] || _usb_latch on
+    elif [ -n "$_uc_l" ]; then
+      if [ "$_uc_on" = 0 ]; then
+        rm -f "$USB_LATCH" 2>/dev/null
+      elif [ "$_uc_na" -eq 1 ]; then
+        now_up
+        case "$_uc_l" in
+          "na "*)
+            if [ $((NOW - ${_uc_l#na })) -ge "$USB_LATCH_NA" ] 2>/dev/null; then
+              rm -f "$USB_LATCH" 2>/dev/null
+            else
+              CABLE=1
+            fi ;;
+          *)
+            _usb_latch "na $NOW"
+            CABLE=1 ;;
+        esac
+      else
+        CABLE=1
+        [ "$_uc_l" = on ] || _usb_latch on
+      fi
+    fi
+  fi
+  unset _uc_on _uc_t _uc_s _uc_f _uc_seen _uc_na _uc_udc _uc_l
   return 0
+}
+
+# _usb_latch <text> - writes the USB latch file (run/, cleared on boot).
+_usb_latch() {
+  [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR" 2>/dev/null
+  printf '%s\n' "$1" >"$USB_LATCH.tmp.$$" 2>/dev/null &&
+    mv -f "$USB_LATCH.tmp.$$" "$USB_LATCH" 2>/dev/null
+  rm -f "$USB_LATCH.tmp.$$" 2>/dev/null
+  return 0
+}
+
+# wifi_up - 0 when the Wi-Fi interface is up (connected). Builtins only.
+wifi_up() {
+  _wu=""
+  [ -r "$SYSFS_CLASS/net/$WIFI_IF/operstate" ] &&
+    read -r _wu <"$SYSFS_CLASS/net/$WIFI_IF/operstate" 2>/dev/null
+  [ "$_wu" = up ]
+}
+
+# wifi_net - the Wi-Fi network right now: WIFI_NET = trusted (Android allows
+# wireless debugging on it without asking), untrusted, none (not connected)
+# or unknown (the Wi-Fi service did not answer); WIFI_BSSID, WIFI_IP.
+wifi_net() {
+  WIFI_NET=none WIFI_BSSID="" WIFI_IP=""
+  wifi_up || return 0
+  _wn=$(cmd wifi status 2>/dev/null)
+  case "$_wn" in
+    *"is connected to"*) ;;
+    *"Wifi is"*) unset _wn; return 0 ;;
+    *) WIFI_NET=unknown; unset _wn; return 0 ;;
+  esac
+  case "$_wn" in
+    *"BSSID: "*)
+      WIFI_BSSID=${_wn#*BSSID: }
+      WIFI_BSSID=${WIFI_BSSID%%,*}
+      WIFI_BSSID=${WIFI_BSSID%%"$_NL"*} ;;
+  esac
+  case "$_wn" in
+    *"IP: /"*)
+      WIFI_IP=${_wn#*IP: /}
+      WIFI_IP=${WIFI_IP%%,*}
+      WIFI_IP=${WIFI_IP%%"$_NL"*} ;;
+  esac
+  case "$WIFI_IP" in *[!0-9.]* | '') WIFI_IP="" ;; esac
+  WIFI_NET=untrusted
+  case "$WIFI_BSSID" in
+    '' | *[!0-9A-Fa-f:]* | 02:00:00:00:00:00 | 00:00:00:00:00:00) WIFI_BSSID="" ;;
+    *) grep -qiF "$WIFI_BSSID" "$ADB_KEYSTORE" 2>/dev/null && WIFI_NET=trusted ;;
+  esac
+  unset _wn
+  return 0
+}
+
+# pair_active - 0 while the pairing window is open; PAIR_UNTIL, PAIR_PREV.
+pair_active() {
+  PAIR_UNTIL=0 PAIR_PREV=""
+  [ -f "$PAIR_FILE" ] || return 1
+  read -r PAIR_UNTIL PAIR_PREV <"$PAIR_FILE" 2>/dev/null
+  case "$PAIR_UNTIL" in '' | *[!0-9]*) PAIR_UNTIL=0 ;; esac
+  now_up
+  [ "$NOW" -lt "$PAIR_UNTIL" ]
+}
+
+# pair_end - closes the pairing window. Developer Options managed: the next
+# check hides them again. Not managed: the value from before is put back.
+pair_end() {
+  [ -f "$PAIR_FILE" ] || return 0
+  pair_active
+  rm -f "$PAIR_FILE" 2>/dev/null
+  if [ "$CFG_development_settings_enabled" = skip ]; then
+    case "$PAIR_PREV" in
+      0 | null) set_raw development_settings_enabled "$PAIR_PREV" ;;
+    esac
+  fi
+  log_info "Pairing window closed"
+  return 0
+}
+
+# wifi_port - the port adbd listens on for wireless debugging, into WIFI_PORT
+# (empty while it is off).
+wifi_port() {
+  WIFI_PORT=$(getprop service.adb.tls.port 2>/dev/null)
+  case "$WIFI_PORT" in '' | 0 | *[!0-9]*) WIFI_PORT="" ;; esac
 }
 
 # key_want <key> - the value the key should have right now, into WANT.
@@ -313,6 +470,9 @@ key_want() {
       *) WANT=nodetect ;;
     esac
   fi
+  # adb_wifi_enabled=1: on when Android trusts the network (check_keys).
+  [ "$1" = adb_wifi_enabled ] && [ "$WANT" = 1 ] && WANT=net
+  return 0
 }
 
 # mock_holders - packages whose mock_location AppOp is "allow", comma
@@ -877,6 +1037,9 @@ write_default_config() {
 # 1 = force on, 0 = force off, skip = leave this setting alone
 # adb_enabled also takes usb: on only while a computer is connected
 adb_enabled=1
+# adb_wifi_enabled: 1 = wireless debugging on at boot and on every connect to
+# a Wi-Fi network Android trusts; 0 = keep it off
+adb_wifi_enabled=skip
 development_settings_enabled=0
 extended_power_menu=1
 adbinstall=1
@@ -1344,6 +1507,9 @@ restore_originals() {
       *:null) ;;
       *:'' | *:*[!0-9.]*) continue ;;
     esac
+    # Wireless debugging is never turned on by a restore: Android would ask
+    # on the phone, or start it on a network the user has since left.
+    [ "$_ro_k" = adb_wifi_enabled ] && [ "$_ro_v" = 1 ] && continue
     # Developer Options the module hid are left visible, so they never
     # stay hidden with no module left to show them.
     if [ "$_ro_k" = development_settings_enabled ]; then

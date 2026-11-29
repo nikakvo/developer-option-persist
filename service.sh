@@ -55,6 +55,7 @@ done
 unset _k
 
 APPLIED=0
+WIFI_RETRY=0
 # Keys whose original could not be saved; each is logged once per process.
 SO_FAILED=" "
 
@@ -83,8 +84,16 @@ check_keys() {
   fi
 
   lock_acquire "$APPLY_LOCK" 3 || return 1
+  [ -f "$PAIR_FILE" ] && ! pair_active && pair_end
+  _ck_fresh=0
   for _ck_k in $1; do
     eval "_ck_want=\$CFG_$_ck_k"
+    _ck_cfg=$_ck_want
+    # Pairing window open: Developer Options stay shown.
+    if [ "$_ck_k" = development_settings_enabled ] && [ -f "$PAIR_FILE" ]; then
+      eval "RES_$_ck_k=ok"
+      continue
+    fi
     eval "_ck_prev=\$RES_$_ck_k"
     if [ "$_ck_want" = skip ] && is_touched "$_ck_k"; then
       # The key is about to be handed back. The config this pass started
@@ -131,6 +140,41 @@ check_keys() {
       eval "RES_$_ck_k=unread"
       continue
     fi
+    # adb_wifi_enabled=1: turned on after a connect to a network Android
+    # trusts. Anything else leaves it as it is (no prompt on the phone, no
+    # fight with an off), so the check counts as ok.
+    if [ "$_ck_want" = net ]; then
+      eval "RES_$_ck_k=ok"
+      if [ "$LIVE" = 1 ]; then
+        WIFI_ARM=0
+        continue
+      fi
+      [ "$WIFI_ARM" -eq 1 ] && wifi_up || continue
+      if [ "$WIFI_LEFT" -le 0 ]; then
+        WIFI_ARM=0
+        continue
+      fi
+      WIFI_LEFT=$((WIFI_LEFT - 1))
+      wifi_net
+      case "$WIFI_NET" in
+        trusted) ;;
+        untrusted)
+          WIFI_ARM=0
+          log_info "Wireless debugging: this Wi-Fi network is not trusted yet - left off"
+          continue ;;
+        *)
+          # Connected, but Android does not show the network yet.
+          WIFI_RETRY=1
+          continue ;;
+      esac
+      if [ "$WIFI_TRIES" -ge 2 ]; then
+        WIFI_ARM=0
+        log_warn "Wireless debugging: Android turned it off again - left off until the next Wi-Fi connect"
+        continue
+      fi
+      WIFI_TRIES=$((WIFI_TRIES + 1))
+      _ck_want=1
+    fi
     if [ "$LIVE" = "$_ck_want" ]; then
       eval "RES_$_ck_k=ok"
       continue
@@ -149,6 +193,23 @@ check_keys() {
     # Without its original (or its managed mark) the key could never be put
     # back, so it is left alone until both can be written.
     if ! is_touched "$_ck_k"; then
+      # A take-over is checked against the files once more: the WebUI may
+      # have removed or changed the key a moment ago (the daemon then took
+      # a removed custom key over again with its old value). A changed
+      # value is checked on the next pass, which the config change starts.
+      if [ "$_ck_fresh" -eq 0 ]; then
+        load_config
+        _ck_fresh=1
+      fi
+      eval "_ck_now=\${CFG_$_ck_k-}"
+      case " $KEYS " in
+        *" $_ck_k "*) ;;
+        *) _ck_now="" ;;
+      esac
+      if [ "$_ck_now" != "$_ck_cfg" ]; then
+        eval "RES_$_ck_k=skip"
+        continue
+      fi
       if ! set_original "$_ck_k" "$LIVE_RAW" || ! set_touched "$_ck_k" 1; then
         case "$SO_FAILED" in
           *" $_ck_k "*) ;;
@@ -206,7 +267,7 @@ check_keys() {
     log_rotate
   fi
   refresh_status
-  unset _ck_k _ck_want _ck_prev _ck_old _ck_need
+  unset _ck_k _ck_want _ck_prev _ck_old _ck_need _ck_fresh _ck_cfg _ck_now
   return 0
 }
 
@@ -264,7 +325,10 @@ apply_profile() {
 # on_config_change - reload, then re-check everything against the new values.
 on_config_change() {
   _occ_engine=$CFG_engine
+  _occ_wifi=$CFG_adb_wifi_enabled
   load_config warn
+  # Choosing wireless debugging counts as a connect: on now if trusted.
+  [ "$CFG_adb_wifi_enabled" = 1 ] && [ "$_occ_wifi" != 1 ] && wifi_arm
   log_debug "Config reloaded"
   if [ "$CFG_profile" != "$ACTIVE_PROFILE" ]; then
     apply_profile
@@ -279,7 +343,7 @@ on_config_change() {
   fi
   DG=1 DS=1 DP=1 DA=1
   DUE_G=0 DUE_S=0 DUE_P=0 DUE_A=0
-  unset _occ_engine
+  unset _occ_engine _occ_wifi
 }
 
 # usb_watch - with adb_enabled=usb, a cable change makes the global keys due
@@ -306,6 +370,74 @@ usb_watch() {
 # usb_cap - how long the daemon may wait before the next usb_watch, into T.
 usb_cap() {
   [ "$CFG_adb_enabled" = usb ] && [ "$T" -gt "$USB_POLL" ] && T=$USB_POLL
+  return 0
+}
+
+# wifi_arm - a connect: wireless debugging may be turned on again.
+wifi_arm() {
+  WIFI_ARM=1 WIFI_LEFT=3 WIFI_TRIES=0
+}
+
+# wifi_watch - with adb_wifi_enabled=1, the Wi-Fi interface coming up makes
+# the global keys due a few seconds later (Android first finishes the
+# connect). Builtins only; called on every pass of the daemon loop.
+WIFI_UP_LAST=""
+WIFI_DUE_AT=0
+wifi_watch() {
+  if [ "$CFG_adb_wifi_enabled" != 1 ]; then
+    WIFI_UP_LAST="" WIFI_DUE_AT=0 WIFI_RETRY=0
+    return 0
+  fi
+  if wifi_up; then _ww=1; else _ww=0; fi
+  now_up
+  if [ "$_ww" != "$WIFI_UP_LAST" ]; then
+    if [ "$_ww" = 1 ] && [ -n "$WIFI_UP_LAST" ]; then
+      log_debug "Wi-Fi connected"
+      wifi_arm
+      WIFI_DUE_AT=$((NOW + 5))
+    fi
+    WIFI_UP_LAST=$_ww
+  fi
+  if [ "$WIFI_RETRY" -eq 1 ]; then
+    WIFI_RETRY=0
+    WIFI_DUE_AT=$((NOW + WIFI_POLL))
+  fi
+  if [ "$WIFI_DUE_AT" -gt 0 ] && [ "$NOW" -ge "$WIFI_DUE_AT" ]; then
+    WIFI_DUE_AT=0
+    DG=1
+    DUE_G=0
+  fi
+  unset _ww
+}
+
+# wifi_cap - how long the daemon may wait before the next wifi_watch, into T.
+wifi_cap() {
+  [ "$CFG_adb_wifi_enabled" = 1 ] || return 0
+  [ "$T" -gt "$WIFI_POLL" ] && T=$WIFI_POLL
+  if [ "$WIFI_DUE_AT" -gt 0 ]; then
+    _wc=$((WIFI_DUE_AT - NOW))
+    [ "$_wc" -lt 1 ] && _wc=1
+    [ "$T" -gt "$_wc" ] && T=$_wc
+    unset _wc
+  fi
+  return 0
+}
+
+# pair_watch / pair_cap - the end of a pairing window makes the global keys
+# due, so Developer Options are hidden again on time.
+pair_watch() {
+  [ -f "$PAIR_FILE" ] || return 0
+  pair_active && return 0
+  DG=1
+  DUE_G=0
+}
+pair_cap() {
+  [ -f "$PAIR_FILE" ] || return 0
+  pair_active
+  _pc=$((PAIR_UNTIL - NOW))
+  [ "$_pc" -lt 1 ] && _pc=1
+  [ "$T" -gt "$_pc" ] && T=$_pc
+  unset _pc
   return 0
 }
 
@@ -410,6 +542,8 @@ loop_events() {
     now_up
     next_timeout "$WATCH_CAP"
     usb_cap
+    wifi_cap
+    pair_cap
     _ev="" _dir="" _name=""
     WAKE=0
     if read -t "$T" -r _ev _dir _name <&3; then
@@ -443,6 +577,8 @@ loop_events() {
       }
     fi
     usb_watch
+    wifi_watch
+    pair_watch
     process_dirty
     if [ "$RESELECT" -eq 1 ]; then
       stop_watcher
@@ -493,12 +629,16 @@ loop_poll() {
     # check; the files are still compared only once per POLL.
     T=$POLL
     usb_cap
+    wifi_cap
+    pair_cap
     sleep "$T" &
     SLEEP_PID=$!
     wait "$SLEEP_PID"
     SLEEP_PID=""
     now_up
     usb_watch
+    wifi_watch
+    pair_watch
     if [ "$NOW" -lt "$_pnext" ] && [ "$WAKE" -eq 0 ]; then
       DUE_G=0
       process_dirty
@@ -1195,6 +1335,87 @@ cmd_daemon_stop() {
   return 0
 }
 
+# --wifi-on / --wifi-off - turns wireless debugging on or off once, like its
+# switch in Developer Options. On a network Android does not trust yet, the
+# phone asks first ("Always allow on this network" makes it trusted). Not
+# while the config keeps it off. The setting is not taken over by this.
+cmd_wifi() {
+  load_config
+  if [ "$1" = 1 ] && [ "$CFG_adb_wifi_enabled" = 0 ]; then
+    echo "error=kept-off"
+    echo "rc=1"
+    return 1
+  fi
+  if [ "$1" = 1 ]; then
+    wifi_net
+    case "$WIFI_NET" in
+      trusted | untrusted) ;;
+      *)
+        echo "error=no-wifi"
+        echo "rc=1"
+        return 1 ;;
+    esac
+    echo "net=$WIFI_NET"
+  fi
+  if ! settings put global adb_wifi_enabled "$1" >/dev/null 2>&1; then
+    log_error "Wireless debugging could not be turned $([ "$1" = 1 ] && echo on || echo off)"
+    echo "rc=1"
+    return 1
+  fi
+  if [ "$1" = 1 ]; then
+    log_info "Wireless debugging turned on from the WebUI ($WIFI_NET network)"
+  else
+    log_info "Wireless debugging turned off from the WebUI"
+  fi
+  echo "rc=0"
+  return 0
+}
+
+# --wifi-pair - opens Android's Wireless debugging screen ("Pair device with
+# pairing code") while Developer Options are hidden: shows them for the
+# pairing window. --wifi-pair-done (the WebUI, back in front) hides them.
+cmd_wifi_pair() {
+  load_config
+  read_live development_settings_enabled || LIVE=""
+  _wp_prev=$LIVE
+  # A window already open keeps the value from before the first one.
+  pair_active && _wp_prev=$PAIR_PREV
+  now_up
+  [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR" 2>/dev/null
+  if ! printf '%s %s\n' "$((NOW + PAIR_WINDOW))" "$_wp_prev" >"$PAIR_FILE" 2>/dev/null; then
+    echo "error=write"
+    echo "rc=1"
+    return 1
+  fi
+  [ "$LIVE" = 1 ] || settings put global development_settings_enabled 1 >/dev/null 2>&1
+  _wp_out=$(am start -n com.android.settings/.SubSettings \
+    --es :settings:show_fragment com.android.settings.development.WirelessDebuggingFragment 2>&1)
+  case "$_wp_out" in
+    *Error* | *rror:* | *Exception*)
+      pair_end
+      check_keys development_settings_enabled || true
+      log_warn "Pairing: the Wireless debugging screen could not be opened"
+      echo "error=no-screen"
+      echo "rc=1"
+      unset _wp_prev _wp_out
+      return 1 ;;
+  esac
+  log_info "Pairing: Developer Options shown for up to $((PAIR_WINDOW / 60)) min, Wireless debugging screen opened"
+  echo "rc=0"
+  unset _wp_prev _wp_out
+  return 0
+}
+
+cmd_wifi_pair_done() {
+  load_config
+  if [ -f "$PAIR_FILE" ]; then
+    pair_end
+    check_keys development_settings_enabled || true
+  fi
+  echo "rc=0"
+  return 0
+}
+
 cmd_status() {
   load_config
   set_profile_vars "$CFG_profile"
@@ -1231,9 +1452,10 @@ cmd_status() {
     else
       printf 'TOUCHED_%s=0\n' "$_st_k"
     fi
+    [ "$_st_k" = adb_wifi_enabled ] && _st_wlive=$_st_live
     if [ "$_st_want" = skip ]; then
       printf 'MATCH_%s=skip\n' "$_st_k"
-    elif [ "$_st_ok" -eq 1 ] && [ "$_st_live" = "$_st_now" ]; then
+    elif [ "$_st_ok" -eq 1 ] && { [ "$_st_live" = "$_st_now" ] || [ "$_st_now" = net ]; }; then
       printf 'MATCH_%s=1\n' "$_st_k"
     else
       printf 'MATCH_%s=0\n' "$_st_k"
@@ -1264,6 +1486,16 @@ cmd_status() {
   printf 'CUSTOM_KEYS=%s\n' "$CUSTOM_KEYS"
   printf 'CUSTOM_MAX=%s\n' "$CUSTOM_MAX"
   printf 'USB_CABLE=%s\n' "$_st_cable"
+  # Wireless debugging: the network, and the address while it is on.
+  wifi_net
+  printf 'WIFI_NET=%s\n' "$WIFI_NET"
+  _st_addr=""
+  if [ "$_st_wlive" = 1 ]; then
+    wifi_port
+    [ -n "$WIFI_IP" ] && [ -n "$WIFI_PORT" ] && _st_addr="$WIFI_IP:$WIFI_PORT"
+  fi
+  printf 'WIFI_ADDR=%s\n' "$_st_addr"
+  if pair_active; then echo "WIFI_PAIR=1"; else echo "WIFI_PAIR=0"; fi
   printf 'VERSION='; module_version; echo
   printf 'DAEMON=%s\n' "$_dstate"
   printf 'DAEMON_PID=%s\n' "$_st_pid"
@@ -1294,7 +1526,7 @@ cmd_status() {
   printf 'BUSYBOX=%s\n' "${BUSYBOX:-none}"
   printf 'NOW='; date +%s
   printf 'rc=0\n'
-  unset _st_k _st_want _st_now _st_cable _st_live _st_ok _st_pid _st_l _drift _dstate _mode _wpid
+  unset _st_wlive _st_addr _st_k _st_want _st_now _st_cable _st_live _st_ok _st_pid _st_l _drift _dstate _mode _wpid
 }
 
 # cmd_mock_apps - the WebUI picker. Answers at once from the cache; when the
@@ -1363,10 +1595,17 @@ boot_flow() {
     return 0
   fi
   # Anything in run/ is from the previous boot.
-  rm -f "$PID_FILE" "$WATCHER_PID_FILE" "$FIFO" "$STATE_FILE".tmp.* 2>/dev/null
+  rm -f "$PID_FILE" "$WATCHER_PID_FILE" "$FIFO" "$USB_LATCH" "$STATE_FILE".tmp.* 2>/dev/null
   rm -rf "$LOCK_DIR" 2>/dev/null
   mkdir -p "$LOCK_DIR" 2>/dev/null
   cleanup_legacy_runtime
+  # A pairing window from before the reboot ends with the first check
+  # (uptime starts again at 0, so its end time is cleared).
+  if [ -f "$PAIR_FILE" ]; then
+    read -r _bf_u _bf_p <"$PAIR_FILE" 2>/dev/null
+    printf '0 %s\n' "$_bf_p" >"$PAIR_FILE" 2>/dev/null
+    unset _bf_u _bf_p
+  fi
 
   wait_for_prop sys.boot_completed 1 180
   migrate_legacy_config
@@ -1399,6 +1638,10 @@ case "$1" in
     mock_scan
     ;;
   --apply) cmd_apply ;;
+  --wifi-on) cmd_wifi 1 ;;
+  --wifi-off) cmd_wifi 0 ;;
+  --wifi-pair) cmd_wifi_pair ;;
+  --wifi-pair-done) cmd_wifi_pair_done ;;
   --restore) cmd_restore ;;
   --snapshot) cmd_snapshot ;;
   --export) cmd_export ;;

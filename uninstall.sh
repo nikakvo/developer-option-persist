@@ -113,6 +113,10 @@ restore() {
     v=${v%"$(printf '\r')"}
     # Where each key lives (same table as key_info in sh/common.sh).
     case "$k" in
+      adb_wifi_enabled)
+        # Never turned on by uninstall, only back off.
+        [ "$v" = 1 ] && continue
+        ns=global t=$k ;;
       adb_enabled | development_settings_enabled | verifier_verify_adb_installs | \
         window_animation_scale | transition_animation_scale | animator_duration_scale | \
         stay_on_while_plugged_in)

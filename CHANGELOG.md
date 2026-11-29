@@ -2,28 +2,24 @@
 
 All notable changes to Developer Options Persist are documented here.
 
-## Unreleased
+## v12
 
-**Fixes**
-- Apply Now says "Apply busy, try again" while another apply is running, and shows an error when the daemon could not be restarted, instead of a green "Applied".
-- Restore Original while another apply is running answers busy and no longer drops the other apply's lock.
-- A hand-edited config whose last line has no line break no longer loses that line's setting when a missing setting is added at boot.
-- A config line holding a list of key names is not taken as one key.
-- A mock location app whose package name contains "rror" (for example a "mirror" app) is read correctly and put back on uninstall.
-- A custom value containing "Exception" is refused: Android's error text looks the same, so it could never be read back.
+**Module**
+- Wireless debugging: turn it on or off and see the address to connect to without showing Developer Options. Optionally the module turns it on at boot and every time the phone joins a Wi-Fi network you allowed it on; it never turns it on on a network you have not allowed, and an off on the same network is left alone. Not managed by default.
+- USB debugging "only while a computer is connected" no longer drops and reconnects the USB connection every two seconds on laptop USB-C ports with a power contract. Once a computer is seen, USB debugging stays on until the cable is pulled out.
+- A custom setting removed in the WebUI is no longer taken over again by the daemon with its old value.
+- Apply Now, Restore Original and adding or removing a custom setting answer busy while another apply is running, instead of a false "Applied" or a dropped lock. Two processes that find the same abandoned lock can no longer both take it.
+- The config, custom list, snapshot and managed list are replaced only when written in full; a setting whose original value cannot be saved is not changed, and a value over several lines is never saved as an original.
+- A hand-edited config whose last line has no line break keeps that line when a missing setting is added at boot. A config line with a list of key names is not taken as one key.
 - Restore Original and uninstall put back custom values that are not numbers.
-- A value that spans several lines is not saved as an original, and a setting whose original cannot be saved is not changed.
-- A config, custom list, snapshot or managed list that could only be written in part is no longer saved over the complete one, also with a system printf that does not report the failure.
-- Two processes that find the same abandoned lock can no longer both take it.
-- Adding or removing a custom setting while another apply is running answers "Busy, try again" instead of leaving the old setting's saved value behind for a new one.
-- New Snapshot says "could not save" instead of "busy" when a value could not be written.
-- Importing a config with custom settings works also when the module runs under the system shell instead of busybox.
+- A custom value containing "Exception" is refused (it reads like Android's error text and could never be read back).
+- A mock location app with "rror" in its package name (for example a "mirror" app) is read correctly and put back on uninstall.
+- Importing a config with custom settings also works when the module runs under the system shell.
 
-**Help**
-- The file layout lists the uninstall log and says which runtime files a reboot clears.
-
-**Tests**
-- `sh tests/run.sh` runs the module scripts against stubbed Android tools; `tests/webui-toasts.js` checks the WebUI toasts under node.
+**WebUI**
+- Wireless Debugging card on the Settings tab: Turn on / Turn off, the network state, the adb connect address with a COPY button while it is on, and Pair, which opens Android's pairing screen for a new computer and hides Developer Options again when you come back.
+- Messages say busy, failed or could not save where that is what happened, instead of a green success.
+- Help: wireless debugging, the USB-C laptop case, and a file layout that lists the uninstall log and which runtime files a reboot clears.
 
 ---
 

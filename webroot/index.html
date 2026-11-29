@@ -165,6 +165,16 @@
     .cbtn{flex-shrink:0;background:none;border:1px solid rgba(126,203,53,0.4);color:var(--green);border-radius:8px;padding:8px 14px;font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:0.06em;cursor:pointer;}
     .cbtn:active{opacity:0.5;}
     .cbtn:disabled{opacity:0.3;pointer-events:none;}
+    .cbtn.red{border-color:rgba(224,92,92,0.4);color:var(--red);}
+    .wsub{flex-wrap:wrap;}
+    .wsub .card-sub-text{flex:1 1 100%;}
+    .wsub > .cbtn, .wsub > .wbtns{margin-left:auto;}
+    .wbtns{display:flex;gap:6px;flex-shrink:0;}
+    .wcmd{display:flex;align-items:center;gap:8px;margin-top:6px;padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:6px;}
+    .wcmd code{flex:1;min-width:0;font-family:var(--mono);font-size:11px;color:var(--text-hi);overflow-wrap:anywhere;}
+    .copy-btn{flex-shrink:0;background:transparent;border:1px solid var(--border2);color:var(--text-dim);border-radius:4px;padding:3px 8px;font-family:var(--mono);font-size:9.5px;font-weight:600;letter-spacing:.05em;cursor:pointer;}
+    .copy-btn.copied{color:var(--green);border-color:rgba(126,203,53,0.45);}
+    .copy-btn.failed{color:var(--red);border-color:var(--red);}
     .cform-hint{font-size:10px;font-family:var(--mono);color:var(--text-dim);line-height:1.5;}
     .cform-hint b{color:var(--text);font-weight:600;}
     .card-actions{flex-shrink:0;display:flex;flex-direction:column;gap:6px;}
@@ -302,7 +312,7 @@
   </div>
   <div class="cform-hint" id="cPeek">Type a name to see its current value.</div>
   <div class="cform-hint">The module keeps the value: if Android or the ROM changes it, it is set back.
-    Props must start with <b>persist.</b> Values: letters, digits and <b>. _ , : + -</b>.
+    Props must start with <b>persist.</b> Values: letters, digits and <b>. _ , : + -</b> (not containing <b>Exception</b>).
     The same name again changes its value. Names ending in <b>timeout</b> are in milliseconds;
     pick <b>min</b> or <b>sec</b> and type the number.</div>
 </div>
@@ -628,6 +638,7 @@ function fmtBytes(n) {
 // The Developer Options card is inverted: the toggle means "hidden".
 var ICONS = {
   adb_enabled: '<path d="M5 7l3-3M19 7l-3-3"/><path d="M4 10h16v4a8 8 0 0 1-16 0z"/>',
+  adb_wifi_enabled: '<path d="M2 9a15 15 0 0 1 20 0"/><path d="M5.5 12.5a10 10 0 0 1 13 0"/><path d="M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="19.5" r="1"/>',
   development_settings_enabled: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
   extended_power_menu: '<path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/>',
   adbinstall: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
@@ -646,6 +657,7 @@ var ANIM_VALUES = ['0', '0.5', '1', '1.5', '2', '5', '10'];
 var ANIM_DESC = 'How fast animations play. 0.5x feels faster, off turns them off.';
 var DESC = {
   adb_enabled: 'Lets a computer control the phone over adb.',
+  adb_wifi_enabled: 'adb over Wi-Fi. On: turned on at boot and every time the phone joins a Wi-Fi network you allowed it on. Off: kept off.',
   development_settings_enabled: 'Red hides the Developer Options menu in Settings. The settings inside keep working.',
   extended_power_menu: 'The Extended power menu switch from Developer Options (Xiaomi).',
   adbinstall: 'Lets you install apps over USB (Xiaomi).',
@@ -730,6 +742,7 @@ function renderCards(st) {
     var skipped = (cfg === 'skip' || cfg === '');
     // adb_enabled=usb: on only while a computer is connected.
     var usbMode = (k === 'adb_enabled' && cfg === 'usb');
+    var wifiKey = (k === 'adb_wifi_enabled');
 
     // The switch shows what the config asks for; the badge shows what the
     // system reports right now, so a paused or drifting value is visible.
@@ -739,6 +752,11 @@ function renderCards(st) {
       checked = false;
       valText = 'UNMANAGED · ' + live;
       valCls = 'neutral';
+    } else if (wifiKey && cfg === '1') {
+      // On after a connect to a trusted network; an off is left alone.
+      checked = true;
+      valText = live === 'unreadable' ? 'N/A' : (live === '1' ? 'ON' : 'OFF · ' + wifiNetText(st));
+      valCls = live === '1' ? 'on' : 'neutral';
     } else if (usbMode) {
       checked = true;
       valText = (live === 'unreadable' ? 'N/A' : (live === '1' ? 'ON' : 'OFF')) + ' · ' +
@@ -756,7 +774,7 @@ function renderCards(st) {
     }
 
     var card =
-      '<div class="card' + (k === 'adb_enabled' ? ' has-sub' : '') + '" id="card-' + esc(k) + '">' +
+      '<div class="card' + (k === 'adb_enabled' || wifiKey ? ' has-sub' : '') + '" id="card-' + esc(k) + '">' +
         '<div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="1.8">' +
           (ICONS[k] || '') + '</svg></div>' +
         '<div class="card-body">' +
@@ -775,6 +793,7 @@ function renderCards(st) {
           '</label>' +
         '</div>' +
         usbSwitch(k, cfg, st) +
+        wifiSub(k, cfg, live, st) +
       '</div>';
     if (isTweak) tweaks += card; else html += card;
   });
@@ -806,6 +825,125 @@ function usbSwitch(k, cfg, st) {
         '<span class="slider"></span>' +
       '</label>' +
     '</div>';
+}
+
+function wifiNetText(st) {
+  if (st.WIFI_NET === 'trusted') return 'trusted network';
+  if (st.WIFI_NET === 'untrusted') return 'network not allowed yet';
+  if (st.WIFI_NET === 'unknown') return 'Wi-Fi not answering';
+  return 'no Wi-Fi';
+}
+
+// Wireless debugging: the address to connect to while it is on, and a
+// button that turns it on or off once (like its switch in Developer
+// Options). Only real values: the address is what adbd and Wi-Fi report.
+function wifiSub(k, cfg, live, st) {
+  if (k !== 'adb_wifi_enabled') return '';
+  var on = (live === '1');
+  var addr = st.WIFI_ADDR || '';
+  var text, hint = '', btn = '';
+  if (on) {
+    text = addr ? 'Connect from the computer' : 'On · waiting for the address';
+    btn = '<div class="wbtns"><button class="cbtn" onclick="wifiPair()">Pair</button>' +
+      '<button class="cbtn red" onclick="wifiOnce(0)">Turn off</button></div>';
+  } else if (cfg === '0') {
+    text = 'Kept off';
+    hint = 'Turn the switch on to use wireless debugging';
+  } else {
+    text = 'Turn on now';
+    if (st.WIFI_NET === 'untrusted') hint = 'The phone asks first: tick "Always allow on this network"';
+    else if (st.WIFI_NET !== 'trusted') hint = 'Connect to Wi-Fi first';
+    btn = '<button class="cbtn" onclick="wifiOnce(1)"' +
+      (st.WIFI_NET === 'trusted' || st.WIFI_NET === 'untrusted' ? '' : ' disabled') + '>Turn on</button>';
+  }
+  var cmd = (on && addr) ? 'adb connect ' + addr : '';
+  return '<div class="card-sub wsub">' +
+      '<div class="card-sub-text">' + esc(text) +
+        (cmd ? '<div class="wcmd"><code id="wifiCmd">' + esc(cmd) + '</code>' +
+          '<button class="copy-btn" onclick="copyWifi(this)">COPY</button></div>' : '') +
+        (on ? '<div class="card-desc">' + (st.WIFI_PAIR === '1'
+          ? 'Pairing: Developer Options are shown until you come back here (5 min at most).'
+          : 'A computer you allowed over USB connects without pairing. A new one: tap Pair, then "Pair device with pairing code"; Developer Options are hidden again when you come back here.') +
+          '</div>' : '') +
+        (hint ? '<div class="card-key">' + esc(hint) + '</div>' : '') +
+      '</div>' + btn +
+    '</div>';
+}
+
+// Pair: shows Developer Options for the moment and opens Android's Wireless
+// debugging screen (it closes itself while they are hidden). Coming back to
+// the WebUI hides them again; the module also does after 5 minutes.
+var PAIRING = false;
+async function wifiPair() {
+  try {
+    var out = parseKV(await svc('--wifi-pair', 30000));
+    if (out.rc === '0') {
+      PAIRING = true;
+    } else {
+      showToast(out.error === 'no-screen' ? 'Could not open the pairing screen' : 'Pairing failed', 'err');
+      await refreshStatus();
+    }
+  } catch (e) {
+    showToast('Error: ' + (e.message || e), 'err');
+  }
+}
+async function pairDone() {
+  if (!PAIRING && !(STATUS && STATUS.WIFI_PAIR === '1')) return;
+  PAIRING = false;
+  try {
+    var out = parseKV(await svc('--wifi-pair-done', 30000));
+    if (out.rc === '0') showToast('Developer Options hidden again', 'ok');
+  } catch (e) {}
+  await refreshStatus();
+  await loadLogs();
+}
+
+async function wifiOnce(v) {
+  var card = document.getElementById('card-adb_wifi_enabled');
+  if (card) card.classList.add('loading');
+  try {
+    var out = parseKV(await svc(v ? '--wifi-on' : '--wifi-off', 30000));
+    if (out.rc === '0') {
+      showToast(v ? (out.net === 'untrusted' ? 'Allow it on the phone' : 'Wireless debugging on') : 'Wireless debugging off', 'ok');
+    } else {
+      showToast(out.error === 'no-wifi' ? 'Not connected to Wi-Fi'
+        : (out.error === 'kept-off' ? 'Kept off by the switch' : 'Write failed'), 'err');
+    }
+  } catch (e) {
+    showToast('Error: ' + (e.message || e), 'err');
+  } finally {
+    if (card) card.classList.remove('loading');
+  }
+  // Android starts adbd and picks the port a moment later.
+  await refreshStatus();
+  if (v) setTimeout(refreshStatus, 2000);
+  await loadLogs();
+}
+
+// The WebView of some root managers has no navigator.clipboard, or rejects it.
+function fallbackCopy(text) {
+  var ta = document.createElement('textarea');
+  ta.value = text; ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed'; ta.style.top = '-1000px';
+  document.body.appendChild(ta); ta.select();
+  var ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  document.body.removeChild(ta);
+  return ok;
+}
+function copyWifi(btn) {
+  var el = document.getElementById('wifiCmd');
+  var text = el ? el.textContent : '';
+  function done(ok) {
+    btn.classList.add(ok ? 'copied' : 'failed');
+    btn.textContent = ok ? 'COPIED' : 'FAILED';
+    setTimeout(function () { btn.classList.remove('copied', 'failed'); btn.textContent = 'COPY'; }, 1600);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallbackCopy(text)); });
+  } else {
+    done(fallbackCopy(text));
+  }
 }
 
 // ── Custom keys ──────────────────────────────────────────────────────────────
@@ -988,7 +1126,7 @@ async function addCustom() {
     } else {
       showToast(out.error === 'bad-target'
         ? (kind === 'prop' ? 'Props must start with persist.' : 'Not a valid name (or a built-in setting)')
-        : (out.error === 'bad-value' ? 'Value: letters, digits and . _ , : + - only'
+        : (out.error === 'bad-value' ? 'Value: letters, digits and . _ , : + - only, no "Exception"'
         : (out.error === 'full' ? 'The list is full'
         : (out.error === 'busy' ? 'Busy, try again' : 'Could not add it'))), 'err');
     }
@@ -1606,6 +1744,8 @@ async function init() {
 
   await refreshAll();
   await loadBackups();
+  // Reopened during a pairing window: hide Developer Options again.
+  if (STATUS && STATUS.WIFI_PAIR === '1') pairDone();
 }
 
 document.addEventListener('DOMContentLoaded', init);
@@ -1613,8 +1753,12 @@ document.addEventListener('DOMContentLoaded', init);
 // One resume handler, not two - v3 registered both focus and visibilitychange
 // and refreshed twice on every return to the app.
 document.addEventListener('visibilitychange', function () {
-  if (!document.hidden && EXEC_MODE) { refreshStatus(); loadLogs(); loadBackups(); }
+  if (document.hidden || !EXEC_MODE) return;
+  if (PAIRING || (STATUS && STATUS.WIFI_PAIR === '1')) { pairDone(); loadBackups(); return; }
+  refreshStatus(); loadLogs(); loadBackups();
 });
+// Some WebViews do not report hidden/visible when another app covers them.
+window.addEventListener('focus', function () { if (EXEC_MODE && PAIRING) pairDone(); });
 
 setInterval(function () {
   if (!document.hidden && EXEC_MODE && !_busy) refreshStatus();

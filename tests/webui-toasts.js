@@ -89,7 +89,21 @@ function customForm(kind, target, value) {
   await expectToast('Custom add: busy', { '--custom-add': 'error=busy\nrc=1\n' }, () => ctx.addCustom(), 'Busy, try again', 'err');
   customForm('system', 'example_mode', '5');
   await expectToast('Custom add: refused value', { '--custom-add': 'error=bad-value\nrc=1\n' }, () => ctx.addCustom(),
-    'Value: letters, digits and . _ , : + - only', 'err');
+    'Value: letters, digits and . _ , : + - only, no "Exception"', 'err');
+  await expectToast('Wireless on: trusted network', { '--wifi-on': 'net=trusted\nrc=0\n' }, () => ctx.wifiOnce(1),
+    'Wireless debugging on', 'ok');
+  await expectToast('Wireless on: the phone asks first', { '--wifi-on': 'net=untrusted\nrc=0\n' }, () => ctx.wifiOnce(1),
+    'Allow it on the phone', 'ok');
+  await expectToast('Wireless on: no Wi-Fi is not a success', { '--wifi-on': 'error=no-wifi\nrc=1\n' }, () => ctx.wifiOnce(1),
+    'Not connected to Wi-Fi', 'err');
+  await expectToast('Wireless on: kept off by the switch', { '--wifi-on': 'error=kept-off\nrc=1\n' }, () => ctx.wifiOnce(1),
+    'Kept off by the switch', 'err');
+  await expectToast('Wireless off', { '--wifi-off': 'rc=0\n' }, () => ctx.wifiOnce(0), 'Wireless debugging off', 'ok');
+  await expectToast('Pair: screen missing', { '--wifi-pair': 'error=no-screen\nrc=1\n' }, () => ctx.wifiPair(),
+    'Could not open the pairing screen', 'err');
+  await expectToast('Pair: back in the WebUI hides Developer Options',
+    { '--wifi-pair': 'rc=0\n', '--wifi-pair-done': 'rc=0\n' },
+    async () => { await ctx.wifiPair(); await ctx.pairDone(); }, 'Developer Options hidden again', 'ok');
   ctx.STATUS = { TARGET_c1: 'example_mode' };
   await expectToast('Custom remove: busy', { '--custom-del': 'error=busy\nrc=1\n' }, () => ctx.delCustom('c1'),
     'Busy, try again', 'err');

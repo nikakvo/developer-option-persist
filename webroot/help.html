@@ -187,6 +187,9 @@
     <div class="kitem"><div class="kname">USB Debugging</div>
       <div class="kdesc">Lets a computer control the phone over adb.</div>
       <div class="kwhere">global / <code>adb_enabled</code></div></div>
+    <div class="kitem"><div class="kname">Wireless Debugging</div>
+      <div class="kdesc">adb over Wi-Fi. Turn it on and see the address without showing Developer Options; optionally on at boot and on allowed networks. Not managed by default.</div>
+      <div class="kwhere">global / <code>adb_wifi_enabled</code></div></div>
     <div class="kitem"><div class="kname">Developer Options</div>
       <div class="kdesc">Hides the Developer Options menu in Settings (the switch is red when hidden). The settings inside keep working.</div>
       <div class="kwhere">global / <code>development_settings_enabled</code></div></div>
@@ -232,6 +235,18 @@
   <h3>USB debugging only while a computer is connected</h3>
   <p>Turn on the blue <strong>Only while a computer is connected</strong> switch under USB Debugging (config value <code>usb</code>). It works only while the main USB Debugging switch is on. USB debugging is then on while the phone is plugged into a computer and off when it is unplugged or on a wall charger. Any app can read whether USB debugging is on, so this keeps it off for banking and game apps while you are not using it. Turn the blue switch off to go back to always on.</p>
   <p>The kernel tells a computer port (<code>SDP</code> / <code>CDP</code> in <code>/sys/class/power_supply/usb/usb_type</code>) from a wall charger (<code>DCP</code>, <code>PD</code>). Those files cannot be watched, so in this mode the daemon reads them every 3 seconds with a shell builtin - no process is started, and the timer sleeps while the phone sleeps. The option is not offered on a device that shows neither file.</p>
+  <p>A laptop USB-C port with a power contract reports <code>PD</code> like a wall charger, so there only the USB controller (<code>/sys/class/udc/*/state</code>) shows the computer. Once a computer has been seen, USB debugging stays on until the cable is pulled out (or the controller has shown <em>not attached</em> for 10 seconds): every change of USB debugging makes Android set the USB connection up again, and the controller drops for a moment, which is not an unplug.</p>
+
+  <h3>Wireless debugging</h3>
+  <p>Android turns wireless debugging off at every reboot and whenever the phone leaves a Wi-Fi network. On a network it does not know yet it asks on the phone first: <em>Allow wireless debugging on this network?</em> with <strong>Always allow on this network</strong>.</p>
+  <ul>
+    <li><strong>Turn on</strong> on the Wireless Debugging card switches it on once, like its switch in Developer Options, while they stay hidden. On a new network the phone asks; tick <strong>Always allow on this network</strong> and the network is remembered. <strong>Turn off</strong> switches it off.</li>
+    <li>While it is on, the card shows the address, for example <code>adb connect 192.168.1.23:37145</code>, with a COPY button. The port is new every time it is turned on.</li>
+    <li>With the main switch <strong>on</strong> (config <code>1</code>) the module turns it on at boot and every time the phone joins a network you allowed it on. It never turns it on on a network you have not allowed, and if you or Android turn it off on the same network, it stays off until the phone joins a network again. If Android turns it off twice right after the module turned it on, the module stops for that network.</li>
+    <li>With the main switch <strong>off</strong> (config <code>0</code>) it is kept off.</li>
+    <li>A computer already allowed over USB (<em>Always allow from this computer</em>) connects with <code>adb connect</code> without pairing. A new computer is paired once: tap <strong>Pair</strong> on the card, then <strong>Pair device with pairing code</strong> on Android's Wireless debugging screen, and run the <code>adb pair</code> it shows on the computer. Android closes that screen while Developer Options are hidden, so the module shows them for that moment and hides them again when you come back here (after 5 minutes at most).</li>
+  </ul>
+  <p>With the switch on, the daemon reads the Wi-Fi interface state every 10 seconds with a shell builtin and asks Android about the network (<code>cmd wifi status</code>) only after the phone has joined one.</p>
 
   <h3>Custom tab</h3>
   <p>Keeps any other setting at the value you choose, the same way as the built-in ones. Pick the kind - <strong>global</strong>, <strong>secure</strong> or <strong>system</strong> (Android settings) or <strong>prop</strong> (only <code>persist.*</code> properties) - type the name and the value, and tap <strong>Add</strong>. The form shows the current value while you type the name.</p>
@@ -303,6 +318,9 @@
   <h3>Settings cards</h3>
   <p>The switch is what the config asks for. The badge under the name is what the system reports right now - green when they match, amber when they do not.</p>
 
+  <h3>Wireless Debugging card</h3>
+  <p>Under the switch: <strong>Turn on</strong> / <strong>Turn off</strong> for once, <strong>Pair</strong> for a new computer, the address to connect to while it is on, and why it is off (no Wi-Fi, or a network not allowed yet). See <a href="#settings">2 · The settings</a>.</p>
+
   <h3>Mock Location App card</h3>
   <p>The picker offers <strong>not managed</strong> plus every installed app that asks for the mock location permission. The list comes from a cache. When apps have been installed, updated or removed, only those are checked again, in the background, and the picker fills in when that is done. The very first scan checks every user app and takes a few seconds. The badge shows which app actually holds the permission. If the chosen app is uninstalled, Android drops its permission and the module switches the setting back to <strong>not managed</strong> on its own.</p>
 
@@ -329,6 +347,8 @@
   <pre class="file"><span class="cm"># 1 = force on, 0 = force off, skip = leave this setting alone</span>
 <span class="cm"># adb_enabled also takes usb: on only while a computer is connected</span>
 adb_enabled=1
+<span class="cm"># 1 = wireless debugging on at boot and on Wi-Fi networks you allowed it on, 0 = kept off</span>
+adb_wifi_enabled=skip
 development_settings_enabled=0
 extended_power_menu=1
 adbinstall=1
@@ -372,6 +392,10 @@ engine=auto</pre>
 </div>
   <div class="code-block"><div class="code-header"><span class="code-label">Settings</span><div class="code-header-right"><div class="code-dots"><span class="code-dot"></span><span class="code-dot"></span><span class="code-dot"></span></div></div></div>
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> adb_enabled 1</span>'</pre><div class="cmd-note">1 | 0 | usb | skip</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
+<div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> adb_wifi_enabled 1</span>'</pre><div class="cmd-note">1 | 0 | skip</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
+<div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--wifi-on</span></span>'</pre><div class="cmd-note">wireless debugging on once (the phone asks on a new network)</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
+<div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--wifi-off</span></span>'</pre><div class="cmd-note">wireless debugging off</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
+<div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--wifi-pair</span></span>'</pre><div class="cmd-note">open the pairing screen; Developer Options shown until --wifi-pair-done or 5 min</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> profile battery</span>'</pre><div class="cmd-note">fast | balanced | battery</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> engine poll</span>'</pre><div class="cmd-note">auto | poll</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
 <div class="cmd-row"><div class="cmd-main"><pre>su <span class="nw">-c</span> 'sh /<wbr>data/<wbr>adb/<wbr>modules/<wbr><span class="nw">dev-options-persist</span>/<wbr>service.sh <span class="sub"><span class="nw">--config</span> mock_location_app com.example.app</span>'</pre><div class="cmd-note">or skip</div></div><button class="copy-btn" type="button" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div>
@@ -410,6 +434,7 @@ engine=auto</pre>
   <div class="note warn">
     If the module hid Developer Options, they are made <strong>visible</strong> again, so they never stay hidden with no module left to show them.
   </div>
+  <p>Wireless debugging is never turned on by Restore Original or uninstall, only back off.</p>
 </div>
 
 <!-- 9 -->
@@ -435,6 +460,9 @@ engine=auto</pre>
 
   <h3>"settings service not answering" in the log</h3>
   <p>The settings service did not respond. This is logged once, not on every retry, and clears on its own. During a reboot it is expected and not logged at all.</p>
+
+  <h3>Wireless debugging does not come on by itself</h3>
+  <p>The module turns it on only on a Wi-Fi network you allowed it on. On that network tap <strong>Turn on</strong> on the card once and tick <strong>Always allow on this network</strong> on the phone. The log says when a network was not allowed yet.</p>
 
   <h3>Interface is blank or shows a red box</h3>
   <p>Your root manager did not provide a working <code>ksu</code> JavaScript bridge. Open the module through KernelSU, SukiSU, APatch or MMRL.</p>
@@ -463,6 +491,8 @@ engine=auto</pre>
     ├── watcher.pid   <span class="cm">cleared on boot</span>
     ├── events        <span class="cm">FIFO between inotifyd and the daemon, cleared on boot</span>
     ├── locks/        <span class="cm">apply, config and scan locks, cleared on boot</span>
+    ├── usb-latch     <span class="cm">a computer was seen on this cable (usb mode), cleared on boot</span>
+    ├── wifi-pair     <span class="cm">pairing window: Developer Options shown until it ends</span>
     ├── mock-scan     <span class="cm">per-app scan results (package, version, 0/1)</span>
     └── mock-scan.stamp  <span class="cm">packages.xml state the scan matches</span></pre>
   <p>Nothing mutable lives in the module directory, because a module update replaces it wholesale.</p>

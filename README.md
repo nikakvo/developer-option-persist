@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Android-green?style=flat-square&logo=android" />
   <img src="https://img.shields.io/badge/root-KernelSU%20%7C%20SukiSU-orange?style=flat-square" />
-  <img src="https://img.shields.io/badge/version-v11-blue?style=flat-square" />
+  <img src="https://img.shields.io/badge/version-v12-blue?style=flat-square" />
   <img src="https://img.shields.io/badge/arch-ARM64-lightgrey?style=flat-square" />
 </p>
 
@@ -25,6 +25,7 @@ It enforces these values:
 | Setting | Where it lives |
 |---|---|
 | USB Debugging | `global / adb_enabled` |
+| Wireless Debugging | `global / adb_wifi_enabled` (not managed by default) |
 | Developer Options | `global / development_settings_enabled` |
 | Extended Power Menu | `secure / extended_power_menu` |
 | Install via USB | `persist.security.adbinstall` |
@@ -58,6 +59,7 @@ Choosing a *mock location app* in Developer Options is not a setting but an AppO
 - **Clean uninstall** - every setting the module changed gets back the value it had right before the module first changed it; settings you set to not managed are left alone, and Developer Options are left visible if the module hid them.
 - **Mock location app** - pick it from the WebUI without showing Developer Options; kept in place like everything else.
 - **USB debugging only while a computer is connected** - on when the phone is plugged into a computer, off when it is unplugged or on a wall charger. Any app can read whether USB debugging is on, so this keeps it off for banking and game apps while you are not using it. See [USB debugging and the cable](#usb-debugging-and-the-cable).
+- **Wireless debugging without Developer Options** - turn it on from the WebUI, see the address to connect to, and let the module turn it on at boot and whenever the phone joins a Wi-Fi network you allowed it on. See [Wireless debugging](#wireless-debugging).
 - **Custom settings** - keep any other Android setting (global, secure or system) or `persist.*` property at the value you choose, from the Custom tab. See [Custom settings](#custom-settings).
 - **Snapshot and backup** - see the value each setting gets back, take today's values as the new originals, and export / import the whole config to `/sdcard/dop`.
 - **Per-key `skip`** - leave any setting unmanaged.
@@ -131,6 +133,7 @@ Without `inotifyd` (every KernelSU / Magisk / APatch busybox has it) or with `en
 
 ```
 adb_enabled=1                 # or usb: on only while a computer is connected
+adb_wifi_enabled=skip         # 1: on at boot and on Wi-Fi networks you allowed it on; 0: kept off
 development_settings_enabled=0
 extended_power_menu=1
 adbinstall=1
@@ -148,15 +151,26 @@ log_level=1
 engine=auto
 ```
 
-Each managed key takes `1` (force on), `0` (force off) or `skip` (leave it alone); `adb_enabled` also takes `usb`; the animation scales take `0`, `0.5`, `1`, `1.5`, `2`, `5` or `10`; `mock_location_app` takes a package name or `skip`. Everything is editable from the WebUI; edit the file directly if you prefer - the daemon picks the change up immediately. CRLF line endings, extra spaces and trailing `# comments` are tolerated; invalid values are ignored with a warning and the key is treated as `skip`.
+Each managed key takes `1` (force on), `0` (force off) or `skip` (leave it alone); `adb_enabled` also takes `usb`; `adb_wifi_enabled=1` means on at boot and on allowed networks (below); the animation scales take `0`, `0.5`, `1`, `1.5`, `2`, `5` or `10`; `mock_location_app` takes a package name or `skip`. Everything is editable from the WebUI; edit the file directly if you prefer - the daemon picks the change up immediately. CRLF line endings, extra spaces and trailing `# comments` are tolerated; invalid values are ignored with a warning and the key is treated as `skip`.
 
 ### USB debugging and the cable
 
 With `adb_enabled=usb` (WebUI: the blue **Only while a computer is connected** switch under USB Debugging, usable while the main switch is on) the daemon turns USB debugging on when the phone is plugged into a computer and off when it is unplugged or on a wall charger. Turning it on by hand while no computer is connected is undone like any other change.
 
-The kernel shows the charger type in `/sys/class/power_supply/usb/usb_type`: a computer port is `SDP` (or `CDP`), a wall charger `DCP` or `PD`. The USB controller state in `/sys/class/udc/*/state` is used as well. These files cannot be watched for changes, and the kernel's event stream is far too busy for this (the display backlight alone sends many events per second), so in this mode the daemon reads them every 3 seconds with a shell builtin - no process is started. While the phone is asleep the timer sleeps too. If a device shows neither file, the option is not offered.
+The kernel shows the charger type in `/sys/class/power_supply/usb/usb_type`: a computer port is `SDP` (or `CDP`), a wall charger `DCP` or `PD`. The USB controller state in `/sys/class/udc/*/state` is used as well. On a laptop USB-C port with a power contract the port reports `PD` like a wall charger, so there only the USB controller shows the computer. Once a computer has been seen, USB debugging stays on until the cable is pulled out (or the controller has shown "not attached" for 10 seconds): every time USB debugging changes, Android sets the USB connection up again and the controller drops for a moment, which must not count as an unplug. These files cannot be watched for changes, and the kernel's event stream is far too busy for this (the display backlight alone sends many events per second), so in this mode the daemon reads them every 3 seconds with a shell builtin - no process is started. While the phone is asleep the timer sleeps too. If a device shows neither file, the option is not offered.
 
 The daemon starts near the end of boot. If the phone was last shut down without a computer, USB debugging stays off during early boot and comes on as soon as the daemon sees the computer. Fastboot and recovery do not depend on this setting.
+
+### Wireless debugging
+
+Android turns wireless debugging off at every reboot and every time the phone leaves a Wi-Fi network, and on a network it does not know yet it asks on the phone first ("Allow wireless debugging on this network?", with **Always allow on this network**). The module works with that instead of against it:
+
+- **Turn on** on the Wireless Debugging card (or `--wifi-on`) switches it on once, like its switch in Developer Options, without showing Developer Options. On a new network the phone asks; tick **Always allow on this network** and that network is remembered. **Turn off** (or `--wifi-off`) switches it off.
+- While it is on, the card shows the address to connect to, for example `adb connect 192.168.1.23:37145`, with a COPY button. The port is new every time it is turned on.
+- With the switch on (`adb_wifi_enabled=1`) the module turns it on at boot and every time the phone joins a network you allowed it on, so after a reboot it is ready without touching the phone. It never turns it on on a network you have not allowed (that would only bring up the question on the phone), and if you or Android turn it off on the same network, it stays off until the phone joins a network again. If Android turns it off twice right after the module turned it on, the module stops for that network.
+- With the switch off (`adb_wifi_enabled=0`) it is kept off.
+- A computer that is already allowed over USB ("Always allow from this computer") connects with `adb connect` without pairing. A new computer is paired once: tap **Pair** on the card, then **Pair device with pairing code** on Android's Wireless debugging screen and run the `adb pair` it shows on the computer. Android closes that screen while Developer Options are hidden, so the module shows them for that moment and hides them again when you come back to the WebUI (after 5 minutes at most).
+- In this mode the daemon reads the Wi-Fi interface state every 10 seconds with a shell builtin; it asks Android about the network (`cmd wifi status`) only when the phone has just joined one. Restore Original and uninstall never turn wireless debugging on; they only turn it back off.
 
 ---
 
@@ -189,6 +203,9 @@ su -c 'sh /data/adb/modules/dev-options-persist/service.sh --export'   # save th
 su -c 'sh /data/adb/modules/dev-options-persist/service.sh --backups'   # list the files in /sdcard/dop
 su -c 'sh /data/adb/modules/dev-options-persist/service.sh --import dop-config-20261110-183000.txt'   # load one back (file name only)
 su -c 'sh /data/adb/modules/dev-options-persist/service.sh --config adb_enabled 1'   # 1 | 0 | usb | skip
+su -c 'sh /data/adb/modules/dev-options-persist/service.sh --config adb_wifi_enabled 1'   # 1 | 0 | skip
+su -c 'sh /data/adb/modules/dev-options-persist/service.sh --wifi-on'   # wireless debugging on once (--wifi-off: off)
+su -c 'sh /data/adb/modules/dev-options-persist/service.sh --wifi-pair'   # open the pairing screen (--wifi-pair-done: hide Developer Options again)
 su -c 'sh /data/adb/modules/dev-options-persist/service.sh --config profile battery'   # fast | balanced | battery
 su -c 'sh /data/adb/modules/dev-options-persist/service.sh --config engine poll'   # auto | poll
 su -c 'sh /data/adb/modules/dev-options-persist/service.sh --config mock_location_app com.example.app'   # or skip
@@ -246,8 +263,17 @@ Nothing can be enforced without it. This should never happen on a booted device.
 **"settings service not answering" in the log**
 Logged once when the settings service does not respond, and cleared on its own. It is not logged during a reboot.
 
+**Wireless debugging does not come on by itself**
+The module turns it on only on a Wi-Fi network you allowed it on. Tap **Turn on** on the Wireless Debugging card once on that network and tick **Always allow on this network** on the phone. The log says when a network was not allowed yet.
+
 **The WebUI is blank or shows a red error box**
 The root manager did not provide a working `ksu` JavaScript bridge. Open the module through KernelSU, SukiSU, APatch or MMRL.
+
+---
+
+## Tests
+
+`sh tests/run.sh` runs the module scripts against stubbed Android tools (`settings`, `getprop`, `setprop`, `appops`, `pm`, `cmd`, a fake sysfs) in a scratch directory; it works with dash, mksh, busybox ash and bash. It also runs `node tests/webui-toasts.js`, which checks the WebUI's messages, when node is installed.
 
 ---
 

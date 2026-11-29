@@ -29,6 +29,7 @@ check() {
 }
 
 if [ -n "${BB_ASH_VERSION:-}" ]; then SHELL_ID="busybox ash $BB_ASH_VERSION"
+elif [ -n "${KSH_VERSION:-}" ]; then SHELL_ID="$KSH_VERSION"
 elif [ -n "${BASH_VERSION:-}" ]; then SHELL_ID="bash $BASH_VERSION (as sh)"
 else SHELL_ID="sh ($(readlink -f /bin/sh 2>/dev/null))"; fi
 echo "# shell: $SHELL_ID"
@@ -41,7 +42,12 @@ cat >"$B/settings" <<'EOF'
 S="$FAKE/settings"
 case "$1" in
   get) if [ -f "$S/$2/$3" ]; then cat "$S/$2/$3"; else echo null; fi ;;
-  put) mkdir -p "$S/$2" && printf '%s\n' "$4" >"$S/$2/$3" ;;
+  put) mkdir -p "$S/$2" && printf '%s\n' "$4" >"$S/$2/$3"
+    # udc-reenum: like Android, a change of adb_enabled sets the USB functions
+    # up again, so the USB controller is "not attached" for a moment.
+    if [ "$3" = adb_enabled ] && [ -f "$FAKE/udc-reenum" ]; then
+      echo "not attached" >"$FAKE/sys/udc/a600000.dwc3/state"
+    fi ;;
   delete) rm -f "$S/$2/$3" ;;
   list)
     for f in "$S/$2"/*; do
@@ -88,6 +94,21 @@ esac
 exit 0
 EOF
 printf '#!/bin/sh\nexit 0\n' >"$B/dumpsys"
+# am start: logged; am-fail makes it answer like a missing activity.
+cat >"$B/am" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$FAKE/am.log"
+[ -f "$FAKE/am-fail" ] && { echo "Error: Activity class does not exist."; exit 1; }
+echo "Starting: Intent { cmp=com.android.settings/.SubSettings }"
+exit 0
+EOF
+# cmd wifi status: the canned answer in wifi-status; every call is counted.
+cat >"$B/cmd" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$FAKE/cmd.log"
+[ "$1 $2" = "wifi status" ] && [ -f "$FAKE/wifi-status" ] && cat "$FAKE/wifi-status"
+exit 0
+EOF
 chmod 755 "$B"/*
 PATH="$B:$PATH"
 export PATH
@@ -100,7 +121,9 @@ newcase() {
   FAKE="$C/fake"
   DOP_DATA_DIR="$C/data"
   DOP_EXPORT_DIR="$C/export"
-  export FAKE DOP_DATA_DIR DOP_EXPORT_DIR
+  DOP_SYSFS="$FAKE/sys"
+  DOP_ADB_KEYSTORE="$FAKE/adb_temp_keys.xml"
+  export FAKE DOP_DATA_DIR DOP_EXPORT_DIR DOP_SYSFS DOP_ADB_KEYSTORE
   mkdir -p "$M/sh" "$FAKE/settings/global" "$FAKE/settings/system" "$FAKE/props" "$FAKE/pkgs"
   for f in service.sh uninstall.sh customize.sh module.prop sh/common.sh; do
     cp "$REPO/$f" "$M/$f"
@@ -479,6 +502,223 @@ OUT=$(MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; ensure_config; load_config; e
 check "stored custom value Exception: boot steps run, c2 still managed" outhas "keys=c2"
 svc --custom-add system example_new 1 >/dev/null
 check "stored custom value Exception: dropped from the file by the next custom write" eval '! grep -q "^c1 " "$DOP_DATA_DIR/custom" && has "$DOP_DATA_DIR/custom" "c2 system example_ok 5"'
+
+# adb_enabled=usb. cable <online> <usb_type> <udc state> sets the fake sysfs.
+cable() {
+  mkdir -p "$FAKE/sys/power_supply/usb" "$FAKE/sys/udc/a600000.dwc3"
+  echo "$1" >"$FAKE/sys/power_supply/usb/online"
+  echo "$2" >"$FAKE/sys/power_supply/usb/usb_type"
+  echo "$3" >"$FAKE/sys/udc/a600000.dwc3/state"
+}
+T_SDP='Unknown [SDP] DCP CDP ACA C PD PD_DRP PD_PPS BrickID'
+T_PD='Unknown SDP DCP CDP ACA C [PD] PD_DRP PD_PPS BrickID'
+T_PPS='Unknown SDP DCP CDP ACA C PD PD_DRP [PD_PPS] BrickID'
+T_NONE='[Unknown] SDP DCP CDP ACA C PD PD_DRP PD_PPS BrickID'
+
+# A laptop USB-C port with a PD contract reads [PD] like a charger; only the
+# UDC shows the computer. Turning adb on makes the UDC drop for a moment:
+# the module must not take that for an unplug (v11 looped every ~2 s).
+newcase usb-pd-laptop
+cable 1 "$T_PD" configured
+OUT=$(svc --config adb_enabled usb)
+check "usb, PD laptop: adb turned on" eval 'outhas rc=0 && test "$(sget global adb_enabled)" = 1'
+: >"$FAKE/udc-reenum"
+echo "not attached" >"$FAKE/sys/udc/a600000.dwc3/state"
+OUT=$(svc --apply)
+check "usb, PD laptop, UDC re-enumerating: adb stays on" eval 'outhas applied=0 && test "$(sget global adb_enabled)" = 1'
+OUT=$(svc --status)
+check "usb, PD laptop, UDC re-enumerating: status cable 1, match" eval 'outhas USB_CABLE=1 && outhas MATCH_adb_enabled=1'
+echo default >"$FAKE/sys/udc/a600000.dwc3/state"
+OUT=$(svc --apply)
+check "usb, PD laptop, UDC default: adb stays on" eval 'outhas applied=0 && test "$(sget global adb_enabled)" = 1'
+cable 0 "$T_NONE" "not attached"
+OUT=$(svc --apply)
+check "usb, unplugged from the PD laptop: adb off at once" eval 'outhas applied=1 && test "$(sget global adb_enabled)" = 0'
+check "usb, unplugged: latch cleared" test ! -f "$DOP_DATA_DIR/run/usb-latch"
+cable 1 "$T_PD" "not attached"
+OUT=$(svc --apply)
+check "usb, PD wall charger: adb stays off" eval 'outhas applied=0 && test "$(sget global adb_enabled)" = 0'
+cable 1 "$T_PPS" "not attached"
+OUT=$(svc --apply)
+check "usb, PPS wall charger: adb stays off" test "$(sget global adb_enabled)" = 0
+rm -f "$FAKE/udc-reenum"
+cable 1 "$T_SDP" "not attached"
+OUT=$(svc --apply)
+check "usb, USB-A computer port (SDP): adb on before USB set-up" eval 'outhas applied=1 && test "$(sget global adb_enabled)" = 1'
+cable 0 "$T_NONE" "not attached"
+svc --apply >/dev/null
+check "usb, unplugged from the USB-A port: adb off" test "$(sget global adb_enabled)" = 0
+# Without an online file (UDC only) the latch ends after USB_LATCH_NA
+# seconds of "not attached": a computer would have set the USB up again.
+rm -rf "$FAKE/sys/power_supply"
+echo configured >"$FAKE/sys/udc/a600000.dwc3/state"
+svc --apply >/dev/null
+check "usb, UDC only: computer seen" test "$(sget global adb_enabled)" = 1
+echo "not attached" >"$FAKE/sys/udc/a600000.dwc3/state"
+svc --apply >/dev/null
+check "usb, UDC only, just not attached: adb stays on" eval 'test "$(sget global adb_enabled)" = 1 && grep -q "^na " "$DOP_DATA_DIR/run/usb-latch"'
+read -r _up _ </proc/uptime
+echo "na $((${_up%%.*} - 11))" >"$DOP_DATA_DIR/run/usb-latch"
+svc --apply >/dev/null
+check "usb, UDC only, not attached for 11 s: adb off" eval 'test "$(sget global adb_enabled)" = 0 && test ! -f "$DOP_DATA_DIR/run/usb-latch"'
+echo addressed >"$FAKE/sys/udc/a600000.dwc3/state"
+svc --apply >/dev/null
+check "usb, UDC only, addressed without a latch: still off" test "$(sget global adb_enabled)" = 0
+
+# Wireless debugging. wifi <up|down> [bssid] sets the interface and the
+# answer of `cmd wifi status`; the key store trusts aa:bb:cc:00:11:22.
+wifi() {
+  mkdir -p "$FAKE/sys/net/wlan0"
+  if [ "$1" = up ]; then
+    echo up >"$FAKE/sys/net/wlan0/operstate"
+    printf 'Wifi is enabled\nWifi is connected to "Home"\nWifiInfo: SSID: "Home", BSSID: %s, MAC: 12:34:56:78:9a:bc, IP: /192.168.1.23, Security type: 2\n' "$2" >"$FAKE/wifi-status"
+  else
+    echo dormant >"$FAKE/sys/net/wlan0/operstate"
+    printf 'Wifi is enabled\nWifi is not connected\n' >"$FAKE/wifi-status"
+  fi
+  printf '<?xml version="1.0"?>\n<keyStore version="1"><adbKey key="QAAAA" lastConnection="1"/><wifiAP bssid="aa:bb:cc:00:11:22"/></keyStore>\n' >"$DOP_ADB_KEYSTORE"
+}
+cmds() { _n=$(grep -c "wifi status" "$FAKE/cmd.log" 2>/dev/null); echo "${_n:-0}"; }
+
+newcase wifi
+wifi up aa:bb:cc:00:11:22
+OUT=$(svc --config adb_wifi_enabled 1)
+check "wifi, trusted network: --config 1 turns it on" eval 'outhas rc=0 && outhas applied=1 && test "$(sget global adb_wifi_enabled)" = 1'
+check "wifi: original captured" has "$DOP_DATA_DIR/original" adb_wifi_enabled=null
+echo 37145 >"$FAKE/props/service.adb.tls.port"
+OUT=$(svc --status)
+check "wifi, on: status shows the address and the network" eval 'outhas WIFI_ADDR=192.168.1.23:37145 && outhas WIFI_NET=trusted && outhas MATCH_adb_wifi_enabled=1'
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+rm -f "$FAKE/props/service.adb.tls.port"
+OUT=$(svc --status)
+check "wifi, off on a trusted network: no drift, no address" eval 'outhas MATCH_adb_wifi_enabled=1 && outhas WIFI_ADDR= && outhas DRIFT=0'
+OUT=$(svc --apply)
+check "wifi: Apply Now turns it on again (trusted)" eval 'outhas applied=1 && test "$(sget global adb_wifi_enabled)" = 1'
+wifi up 66:77:88:99:aa:bb
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+OUT=$(svc --apply)
+check "wifi, untrusted network: left off" eval 'outhas applied=0 && test "$(sget global adb_wifi_enabled)" = 0'
+check "wifi, untrusted network: logged" grep -q "not trusted yet - left off" "$DOP_DATA_DIR/logs/service.log"
+OUT=$(svc --status)
+check "wifi, untrusted network: status says so" outhas WIFI_NET=untrusted
+OUT=$(svc --wifi-on)
+check "wifi: --wifi-on on an untrusted network writes it (Android asks)" eval 'outhas rc=0 && outhas net=untrusted && test "$(sget global adb_wifi_enabled)" = 1'
+OUT=$(svc --wifi-off)
+check "wifi: --wifi-off" eval 'outhas rc=0 && test "$(sget global adb_wifi_enabled)" = 0'
+wifi down
+: >"$FAKE/cmd.log"
+OUT=$(svc --apply)
+check "wifi, interface down: left off, Wi-Fi service not asked" eval 'test "$(sget global adb_wifi_enabled)" = 0 && test "$(cmds)" = 0'
+OUT=$(svc --wifi-on)
+check "wifi, not connected: --wifi-on refused" eval 'outhas rc=1 && outhas error=no-wifi && test "$(sget global adb_wifi_enabled)" = 0'
+OUT=$(svc --status)
+check "wifi, not connected: status none" outhas WIFI_NET=none
+wifi up aa:bb:cc:00:11:22
+echo 1 >"$FAKE/settings/global/adb_wifi_enabled"
+OUT=$(svc --config adb_wifi_enabled 0)
+check "wifi: config 0 turns it off" eval 'outhas applied=1 && test "$(sget global adb_wifi_enabled)" = 0'
+OUT=$(svc --wifi-on)
+check "wifi, kept off: --wifi-on refused" eval 'outhas rc=1 && outhas error=kept-off && test "$(sget global adb_wifi_enabled)" = 0'
+OUT=$(svc --config adb_wifi_enabled bogus)
+check "wifi: invalid value refused" outhas rc=1
+
+# Pairing: Developer Options shown while the screen is open, then hidden.
+newcase wifi-pair
+wifi up aa:bb:cc:00:11:22
+svc --config development_settings_enabled 0 >/dev/null
+OUT=$(svc --wifi-pair)
+check "pair: rc=0, Developer Options shown" eval 'outhas rc=0 && test "$(sget global development_settings_enabled)" = 1'
+check "pair: the Wireless debugging screen opened" grep -q 'show_fragment com.android.settings.development.WirelessDebuggingFragment' "$FAKE/am.log"
+check "pair: window file holds the value from before" eval 'read -r _u _p <"$DOP_DATA_DIR/run/wifi-pair" && test "$_p" = 0'
+OUT=$(svc --apply)
+check "pair: Apply Now does not hide them during the window" test "$(sget global development_settings_enabled)" = 1
+OUT=$(svc --status)
+check "pair: status WIFI_PAIR=1" outhas WIFI_PAIR=1
+OUT=$(svc --wifi-pair)
+check "pair: a second tap keeps the value from before the first" eval 'read -r _u _p <"$DOP_DATA_DIR/run/wifi-pair" && test "$_p" = 0'
+OUT=$(svc --wifi-pair-done)
+check "pair done: hidden again, window closed" eval 'outhas rc=0 && test "$(sget global development_settings_enabled)" = 0 && test ! -f "$DOP_DATA_DIR/run/wifi-pair"'
+OUT=$(svc --status)
+check "pair done: status WIFI_PAIR=0" outhas WIFI_PAIR=0
+OUT=$(svc --wifi-pair-done)
+check "pair done without a window: rc=0, nothing changed" eval 'outhas rc=0 && test "$(sget global development_settings_enabled)" = 0'
+svc --wifi-pair >/dev/null
+echo "1 0" >"$DOP_DATA_DIR/run/wifi-pair"
+svc --apply >/dev/null
+check "pair: window over (timeout) - the next check hides them" eval 'test "$(sget global development_settings_enabled)" = 0 && test ! -f "$DOP_DATA_DIR/run/wifi-pair"'
+: >"$FAKE/am-fail"
+OUT=$(svc --wifi-pair)
+check "pair: screen missing - error, hidden again" eval 'outhas error=no-screen && outhas rc=1 && test "$(sget global development_settings_enabled)" = 0 && test ! -f "$DOP_DATA_DIR/run/wifi-pair"'
+rm -f "$FAKE/am-fail"
+# Developer Options not managed: the value from before comes back.
+svc --config development_settings_enabled skip >/dev/null
+echo 0 >"$FAKE/settings/global/development_settings_enabled"
+svc --wifi-pair >/dev/null
+check "pair, not managed: shown" test "$(sget global development_settings_enabled)" = 1
+svc --wifi-pair-done >/dev/null
+check "pair done, not managed: the value from before (0) is back" test "$(sget global development_settings_enabled)" = 0
+echo 1 >"$FAKE/settings/global/development_settings_enabled"
+svc --wifi-pair >/dev/null
+svc --wifi-pair-done >/dev/null
+check "pair, not managed, visible before: stays visible" test "$(sget global development_settings_enabled)" = 1
+# The daemon: the end of the window makes a check due.
+svc --config development_settings_enabled 0 >/dev/null
+svc --wifi-pair >/dev/null
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+LIVE_CACHE=0
+load_config
+T=1800 DG=0
+pair_cap
+echo "cap=$T"
+echo "1 0" >"$PAIR_FILE"
+pair_watch
+echo "due=$DG"
+check_keys "$KEYS"
+echo "dev=$(settings get global development_settings_enabled)"' "$M/service.sh" 2>&1)
+check "pair daemon: wait capped to the window" eval 'case "$OUT" in *cap=30[0-9]*|*cap=29[0-9]*) true ;; *) false ;; esac'
+check "pair daemon: window over - global keys due" outhas due=1
+check "pair daemon: then hidden" outhas dev=0
+
+# Restore Original and uninstall never turn it on.
+newcase wifi-restore
+wifi up aa:bb:cc:00:11:22
+echo 1 >"$FAKE/settings/global/adb_wifi_enabled"
+svc --config adb_wifi_enabled 0 >/dev/null
+check "wifi restore setup: original 1, now 0" eval 'has "$DOP_DATA_DIR/original" adb_wifi_enabled=1 && test "$(sget global adb_wifi_enabled)" = 0'
+svc --restore >/dev/null
+check "wifi: Restore Original does not turn it on" test "$(sget global adb_wifi_enabled)" = 0
+
+# The daemon's rules: an off on the same network stays off; a new connect
+# turns it on again; Android turning it off twice in a row is final.
+newcase wifi-daemon
+wifi up aa:bb:cc:00:11:22
+svc --config adb_wifi_enabled 1 >/dev/null
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+LIVE_CACHE=0 # as in the daemon
+load_config
+WIFI_UP_LAST=1
+WIFI_ARM=0
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+check_keys adb_wifi_enabled
+echo "same=$(settings get global adb_wifi_enabled)"
+echo dormant >"$FAKE/sys/net/wlan0/operstate"
+wifi_watch
+echo up >"$FAKE/sys/net/wlan0/operstate"
+wifi_watch
+echo "armed=$WIFI_ARM due=$((WIFI_DUE_AT - NOW))"
+check_keys adb_wifi_enabled
+echo "reconnect=$(settings get global adb_wifi_enabled)"
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+check_keys adb_wifi_enabled
+echo "second=$(settings get global adb_wifi_enabled)"
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+check_keys adb_wifi_enabled
+echo "third=$(settings get global adb_wifi_enabled) arm=$WIFI_ARM"' "$M/service.sh" 2>&1)
+check "wifi daemon: turned off on the same network - left off" outhas same=0
+check "wifi daemon: interface up again - armed, check due in 5 s" outhas "armed=1 due=5"
+check "wifi daemon: after the reconnect - on" outhas reconnect=1
+check "wifi daemon: Android turned it off once - on again" outhas second=1
+check "wifi daemon: Android turned it off twice - left off" outhas "third=0 arm=0"
 
 # --restore while the daemon runs the event engine: the daemon waits in
 # `read -t` on the watcher's FIFO and must stop through its TERM trap
