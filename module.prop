@@ -1,7 +1,7 @@
 id=dev-options-persist
 name=Developer Options Persist
-version=v12
-versionCode=14
+version=v13
+versionCode=15
 author=Tears Burn
 description=Keeps USB and wireless debugging, Install via USB, extended power menu, the mock location app, tweaks and custom settings in place while hiding Developer Options
 updateJson=https://raw.githubusercontent.com/nikakvo/developer-option-persist/main/update.json

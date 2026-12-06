@@ -760,7 +760,8 @@ function renderCards(st) {
     } else if (usbMode) {
       checked = true;
       valText = (live === 'unreadable' ? 'N/A' : (live === '1' ? 'ON' : 'OFF')) + ' · ' +
-        (st.USB_CABLE === '1' ? 'computer connected' : 'no computer');
+        (st.USB_CABLE === '1' ? 'computer connected' : 'no computer') +
+        (st.USB_WAIT === 'off' ? ' · off in a few seconds' : (st.USB_WAIT === 'unlock' ? ' · on after unlock' : ''));
       valCls = match ? (live === '1' ? 'on' : 'off') : 'neutral';
     } else if (inverted) {
       checked = cfg === '0';

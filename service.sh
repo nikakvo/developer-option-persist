@@ -56,8 +56,28 @@ unset _k
 
 APPLIED=0
 WIFI_RETRY=0
+# Since when the apply lock has been busy for the daemon (0 = free), and
+# whether that was logged.
+BUSY_SINCE=0
+BUSY_LOGGED=0
 # Keys whose original could not be saved; each is logged once per process.
 SO_FAILED=" "
+
+# lock_busy - the apply lock was busy: a warning once it has stayed busy
+# for 10 seconds, so a check that never runs shows up in the log.
+lock_busy() {
+  now_up
+  if [ "$BUSY_SINCE" -eq 0 ]; then
+    BUSY_SINCE=$NOW
+  elif [ "$BUSY_LOGGED" -eq 0 ] && [ $((NOW - BUSY_SINCE)) -ge 10 ]; then
+    BUSY_LOGGED=1
+    _lb=""
+    [ -f "$APPLY_LOCK/pid" ] && read -r _lb <"$APPLY_LOCK/pid" 2>/dev/null
+    log_warn "Apply lock busy for $((NOW - BUSY_SINCE))s (held by pid ${_lb:-?}) - checks wait"
+    unset _lb
+  fi
+  return 0
+}
 
 # check_keys <keys> - verify and correct. Returns 1 if the apply lock was
 # busy (another process is applying right now); the caller retries later.
@@ -83,7 +103,15 @@ check_keys() {
     return 0
   fi
 
-  lock_acquire "$APPLY_LOCK" 3 || return 1
+  if ! lock_acquire "$APPLY_LOCK" 3; then
+    lock_busy
+    return 1
+  fi
+  if [ "$BUSY_LOGGED" -eq 1 ]; then
+    now_up
+    log_info "Apply lock free again after $((NOW - BUSY_SINCE))s"
+  fi
+  BUSY_SINCE=0 BUSY_LOGGED=0
   [ -f "$PAIR_FILE" ] && ! pair_active && pair_end
   _ck_fresh=0
   for _ck_k in $1; do
@@ -124,6 +152,11 @@ check_keys() {
       [ "$_ck_prev" = fail ] ||
         log_error "$_ck_k=usb: this device does not show the USB cable state - USB debugging left as it is"
       eval "RES_$_ck_k=fail"
+      continue
+    fi
+    # adb_enabled=usb, less than USB_OFF_DELAY after the unplug: left as it is.
+    if [ "$_ck_want" = hold ]; then
+      eval "RES_$_ck_k=ok"
       continue
     fi
 
@@ -177,6 +210,18 @@ check_keys() {
     fi
     if [ "$LIVE" = "$_ck_want" ]; then
       eval "RES_$_ck_k=ok"
+      [ "$_ck_k" = adb_enabled ] && [ -f "$USB_UNLOCK" ] && rm -f "$USB_UNLOCK"
+      continue
+    fi
+    # adb_enabled=usb, plugged in while the phone is locked: turned on after
+    # the unlock (the daemon looks again, usb_watch).
+    if [ "$_ck_k" = adb_enabled ] && [ "$_ck_cfg" = usb ] && [ "$_ck_want" = 1 ] && device_locked; then
+      eval "RES_$_ck_k=ok"
+      if [ ! -f "$USB_UNLOCK" ]; then
+        now_up
+        printf '%s\n' "$NOW" >"$USB_UNLOCK" 2>/dev/null
+        log_info "USB: phone locked - USB debugging turns on after the unlock"
+      fi
       continue
     fi
     # A value that looks wrong while the system is going down is not trusted:
@@ -227,6 +272,7 @@ check_keys() {
     set_live "$_ck_k" "$_ck_want"
     if read_live "$_ck_k" && [ "$LIVE" = "$_ck_want" ]; then
       log_info "$_ck_k: $_ck_old -> $_ck_want"
+      [ "$_ck_k" = adb_enabled ] && [ -f "$USB_UNLOCK" ] && rm -f "$USB_UNLOCK"
       APPLIED=$((APPLIED + 1))
       eval "RES_$_ck_k=ok"
     else
@@ -347,24 +393,64 @@ on_config_change() {
 }
 
 # usb_watch - with adb_enabled=usb, a cable change makes the global keys due
-# at once. Builtins only; called on every pass of the daemon loop.
+# at once; so do the end of the off delay after an unplug (USB_OFF) and, while
+# USB debugging waits for the unlock (USB_UNLOCK), a look at the lock every
+# USB_POLL / USB_LOCK_SLOW seconds. Builtins only (files written only on a
+# change); called on every pass of the daemon loop.
 CABLE_LAST=""
+USB_OFF_AT=0
+USB_LOCK_AT=0
 usb_watch() {
   if [ "$CFG_adb_enabled" != usb ]; then
-    CABLE_LAST=""
+    CABLE_LAST="" USB_OFF_AT=0 USB_LOCK_AT=0
+    [ -f "$USB_OFF" ] && rm -f "$USB_OFF"
+    [ -f "$USB_UNLOCK" ] && rm -f "$USB_UNLOCK"
     return 0
   fi
   usb_cable
-  [ "$CABLE" = "$CABLE_LAST" ] && return 0
-  if [ -n "$CABLE_LAST" ]; then
-    case "$CABLE" in
-      1) log_info "USB: connected to a computer" ;;
-      0) log_info "USB: no computer connected" ;;
-    esac
+  now_up
+  if [ "$CABLE" != "$CABLE_LAST" ]; then
+    if [ "$CABLE" = 0 ] && [ "$CABLE_LAST" = 1 ]; then
+      printf '%s\n' "$NOW" >"$USB_OFF" 2>/dev/null
+      USB_OFF_AT=$((NOW + USB_OFF_DELAY))
+      log_info "USB: no computer connected - USB debugging off in ${USB_OFF_DELAY}s unless it comes back"
+    else
+      [ -f "$USB_OFF" ] && rm -f "$USB_OFF"
+      USB_OFF_AT=0
+      if [ -n "$CABLE_LAST" ]; then
+        case "$CABLE" in
+          1) log_info "USB: connected to a computer" ;;
+          0) log_info "USB: no computer connected" ;;
+        esac
+      fi
+    fi
+    [ "$CABLE" = 1 ] || { [ -f "$USB_UNLOCK" ] && rm -f "$USB_UNLOCK"; }
+    CABLE_LAST=$CABLE
+    DG=1
+    DUE_G=0
   fi
-  CABLE_LAST=$CABLE
-  DG=1
-  DUE_G=0
+  if [ "$USB_OFF_AT" -gt 0 ] && [ "$NOW" -ge "$USB_OFF_AT" ]; then
+    USB_OFF_AT=0
+    DG=1
+    DUE_G=0
+  fi
+  if [ -f "$USB_UNLOCK" ]; then
+    if [ "$NOW" -ge "$USB_LOCK_AT" ]; then
+      _uw_s=""
+      read -r _uw_s <"$USB_UNLOCK" 2>/dev/null
+      case "$_uw_s" in '' | *[!0-9]*) _uw_s=$NOW ;; esac
+      if [ $((NOW - _uw_s)) -lt "$USB_LOCK_FAST" ]; then
+        USB_LOCK_AT=$((NOW + USB_POLL))
+      else
+        USB_LOCK_AT=$((NOW + USB_LOCK_SLOW))
+      fi
+      unset _uw_s
+      DG=1
+      DUE_G=0
+    fi
+  else
+    USB_LOCK_AT=0
+  fi
 }
 
 # usb_cap - how long the daemon may wait before the next usb_watch, into T.
@@ -1425,6 +1511,16 @@ cmd_status() {
   _drift=0
   usb_cable
   _st_cable=$CABLE
+  # adb_enabled=usb: "off" = goes off when the delay after the unplug ends,
+  # "unlock" = goes on after the unlock. Both count as matching.
+  _st_wait=""
+  if [ "$CFG_adb_enabled" = usb ]; then
+    if [ "$_st_cable" = 0 ] && usb_off_wait; then
+      _st_wait=off
+    elif [ "$_st_cable" = 1 ] && [ -f "$USB_UNLOCK" ]; then
+      _st_wait=unlock
+    fi
+  fi
   live_cache_fill
   for _st_k in $KEYS; do
     eval "_st_want=\$CFG_$_st_k"
@@ -1455,7 +1551,7 @@ cmd_status() {
     [ "$_st_k" = adb_wifi_enabled ] && _st_wlive=$_st_live
     if [ "$_st_want" = skip ]; then
       printf 'MATCH_%s=skip\n' "$_st_k"
-    elif [ "$_st_ok" -eq 1 ] && { [ "$_st_live" = "$_st_now" ] || [ "$_st_now" = net ]; }; then
+    elif [ "$_st_ok" -eq 1 ] && { [ "$_st_live" = "$_st_now" ] || [ "$_st_now" = net ] || { [ "$_st_k" = adb_enabled ] && [ -n "$_st_wait" ]; }; }; then
       printf 'MATCH_%s=1\n' "$_st_k"
     else
       printf 'MATCH_%s=0\n' "$_st_k"
@@ -1486,6 +1582,7 @@ cmd_status() {
   printf 'CUSTOM_KEYS=%s\n' "$CUSTOM_KEYS"
   printf 'CUSTOM_MAX=%s\n' "$CUSTOM_MAX"
   printf 'USB_CABLE=%s\n' "$_st_cable"
+  printf 'USB_WAIT=%s\n' "$_st_wait"
   # Wireless debugging: the network, and the address while it is on.
   wifi_net
   printf 'WIFI_NET=%s\n' "$WIFI_NET"
@@ -1595,7 +1692,7 @@ boot_flow() {
     return 0
   fi
   # Anything in run/ is from the previous boot.
-  rm -f "$PID_FILE" "$WATCHER_PID_FILE" "$FIFO" "$USB_LATCH" "$STATE_FILE".tmp.* 2>/dev/null
+  rm -f "$PID_FILE" "$WATCHER_PID_FILE" "$FIFO" "$USB_LATCH" "$USB_OFF" "$USB_UNLOCK" "$STATE_FILE".tmp.* 2>/dev/null
   rm -rf "$LOCK_DIR" 2>/dev/null
   mkdir -p "$LOCK_DIR" 2>/dev/null
   cleanup_legacy_runtime

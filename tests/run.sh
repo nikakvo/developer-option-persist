@@ -93,7 +93,19 @@ case "$1:$2" in
 esac
 exit 0
 EOF
-printf '#!/bin/sh\nexit 0\n' >"$B/dumpsys"
+# dumpsys trust: deviceLocked=1 while the file "locked" exists; calls logged.
+cat >"$B/dumpsys" <<'EOF'
+#!/bin/sh
+[ -n "$FAKE" ] || exit 0
+echo "$*" >>"$FAKE/dumpsys.log"
+if [ "$1" = trust ]; then
+  l=0
+  [ -f "$FAKE/locked" ] && l=1
+  echo ' User "Owner" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked='"$l"', isActiveUnlockRunning=0, strongAuthRequired=0x0'
+  echo '     bound=1, connected=1, managingTrust=0, trusted=0'
+fi
+exit 0
+EOF
 # am start: logged; am-fail makes it answer like a missing activity.
 cat >"$B/am" <<'EOF'
 #!/bin/sh
@@ -564,6 +576,97 @@ check "usb, UDC only, not attached for 11 s: adb off" eval 'test "$(sget global 
 echo addressed >"$FAKE/sys/udc/a600000.dwc3/state"
 svc --apply >/dev/null
 check "usb, UDC only, addressed without a latch: still off" test "$(sget global adb_enabled)" = 0
+
+# Off delay: after the daemon saw the computer go away (run/usb-off holds the
+# uptime), USB debugging stays as it is for USB_OFF_DELAY seconds, so the
+# write never lands in the reconfigure Android does itself after an unplug.
+newcase usb-off-delay
+cable 1 "$T_SDP" configured
+svc --config adb_enabled usb >/dev/null
+check "usb off delay: on with a computer" test "$(sget global adb_enabled)" = 1
+cable 0 "$T_NONE" "not attached"
+read -r _up _ </proc/uptime
+echo "${_up%%.*}" >"$DOP_DATA_DIR/run/usb-off"
+OUT=$(svc --apply)
+check "usb off delay: just unplugged, adb left on" eval 'outhas applied=0 && test "$(sget global adb_enabled)" = 1'
+OUT=$(svc --status)
+check "usb off delay: status USB_WAIT=off, WANT hold, match" eval 'outhas USB_WAIT=off && outhas WANT_adb_enabled=hold && outhas MATCH_adb_enabled=1'
+echo "$((${_up%%.*} - 11))" >"$DOP_DATA_DIR/run/usb-off"
+OUT=$(svc --apply)
+check "usb off delay: out for 11 s, adb off" eval 'outhas applied=1 && test "$(sget global adb_enabled)" = 0'
+OUT=$(svc --status)
+check "usb off delay: then status USB_WAIT empty, match" eval 'outhas USB_WAIT= && outhas MATCH_adb_enabled=1'
+echo junk >"$DOP_DATA_DIR/run/usb-off"
+svc --config adb_enabled 1 >/dev/null
+svc --config adb_enabled usb >/dev/null
+check "usb off delay: unreadable usb-off file, off at once" test "$(sget global adb_enabled)" = 0
+
+# usb_watch (daemon side), run on its own: the unplug writes run/usb-off, a
+# replug inside the delay removes it, the end of the delay makes the global
+# keys due.
+newcase usb-watch
+mkdir -p "$DOP_DATA_DIR/run"
+sed -n '/^CABLE_LAST=""/,/^}/p' "$M/service.sh" >"$C/usbwatch.sh"
+uw() {
+  MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; . "$1"; CFG_adb_enabled=usb DG=0 DUE_G=5
+    for step in $2; do
+      case "$step" in
+        in) echo 1 >"$FAKE/sys/power_supply/usb/online"; echo configured >"$FAKE/sys/udc/a600000.dwc3/state" ;;
+        out) echo 0 >"$FAKE/sys/power_supply/usb/online"; echo "not attached" >"$FAKE/sys/udc/a600000.dwc3/state" ;;
+        expire) USB_OFF_AT=1 ;;
+        locked) now_up; echo "$NOW" >"$USB_UNLOCK" ;;
+        unlocked) rm -f "$USB_UNLOCK" ;;
+        w) DG=0; usb_watch; printf "%s " "$DG" ;;
+      esac
+    done
+    [ -f "$USB_OFF" ] && printf off
+    echo' sh "$C/usbwatch.sh" "$1" 2>&1
+}
+cable 1 "$T_SDP" configured
+check "usb_watch: plug-in, no off file" test "$(uw 'in w')" = "1 "
+check "usb_watch: unplug writes run/usb-off, keys due" test "$(uw 'in w out w')" = "1 1 off"
+check "usb_watch: still out, nothing due until the delay ends" test "$(uw 'in w out w w')" = "1 1 0 off"
+check "usb_watch: end of the delay makes the keys due" test "$(uw 'in w out w expire w')" = "1 1 1 off"
+check "usb_watch: replug inside the delay removes run/usb-off" test "$(uw 'in w out w in w')" = "1 1 1 "
+check "usb_watch: waiting for the unlock, a look now, then not before USB_POLL" test "$(uw 'in w locked w w')" = "1 1 0 "
+check "usb_watch: unplug while waiting for the unlock removes the wait" eval 'uw "in w locked out w" >/dev/null; test ! -f "$DOP_DATA_DIR/run/usb-unlock"'
+grep -q "off in 10s unless it comes back" "$DOP_DATA_DIR/logs/service.log" 2>/dev/null
+check "usb_watch: unplug logged with the delay" test $? = 0
+
+# lock_busy: a daemon check that keeps finding the apply lock busy is logged
+# once after 10 s (the v12 log showed "connected" and then nothing).
+newcase lock-busy
+mkdir -p "$DOP_DATA_DIR/run/locks/apply"
+echo 4242 >"$DOP_DATA_DIR/run/locks/apply/pid"
+sed -n '/^lock_busy() {/,/^}/p' "$M/service.sh" >"$C/lockbusy.sh"
+OUT=$(MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; . "$1"; BUSY_SINCE=0 BUSY_LOGGED=0
+  lock_busy; echo "s=$BUSY_SINCE l=$BUSY_LOGGED"; now_up; BUSY_SINCE=$((NOW - 11))
+  lock_busy; echo "l=$BUSY_LOGGED"; lock_busy' sh "$C/lockbusy.sh" 2>&1)
+check "lock_busy: first miss only noted, logged after 10 s, once" eval 'outhas "l=1" && ! outhas "s=0 l=0" && test "$(grep -c "Apply lock busy for 11s (held by pid 4242)" "$DOP_DATA_DIR/logs/service.log")" = 1'
+
+# Plug-in while the phone is locked: USB debugging waits for the unlock (an
+# earlier switch starts MTP while locked and the computer sees no storage).
+newcase usb-locked
+cable 0 "$T_NONE" "not attached"
+svc --config adb_enabled usb >/dev/null
+: >"$FAKE/locked"
+cable 1 "$T_SDP" "not attached"
+OUT=$(svc --apply)
+check "usb locked: plug-in while locked, adb stays off" eval 'outhas applied=0 && test "$(sget global adb_enabled)" = 0'
+check "usb locked: waiting file written and logged" eval 'test -f "$DOP_DATA_DIR/run/usb-unlock" && grep -q "turns on after the unlock" "$DOP_DATA_DIR/logs/service.log"'
+OUT=$(svc --status)
+check "usb locked: status USB_WAIT=unlock, match" eval 'outhas USB_WAIT=unlock && outhas MATCH_adb_enabled=1'
+svc --apply >/dev/null
+check "usb locked: logged once" test "$(grep -c "turns on after the unlock" "$DOP_DATA_DIR/logs/service.log")" = 1
+rm -f "$FAKE/locked"
+OUT=$(svc --apply)
+check "usb locked: unlocked, adb on, waiting file removed" eval 'outhas applied=1 && test "$(sget global adb_enabled)" = 1 && test ! -f "$DOP_DATA_DIR/run/usb-unlock"'
+: >"$FAKE/dumpsys.log"
+: >"$FAKE/locked"
+svc --apply >/dev/null
+check "usb locked: adb already on, locked again, no lock lookup and adb stays on" eval '! grep -q trust "$FAKE/dumpsys.log" && test "$(sget global adb_enabled)" = 1'
+svc --config adb_enabled 1 >/dev/null
+check "usb locked: plain on (not usb) is never held by the lock" test "$(sget global adb_enabled)" = 1
 
 # Wireless debugging. wifi <up|down> [bssid] sets the interface and the
 # answer of `cmd wifi status`; the key store trusts aa:bb:cc:00:11:22.

@@ -2,6 +2,19 @@
 
 All notable changes to Developer Options Persist are documented here.
 
+## v13
+
+**Module**
+- USB debugging "only while a computer is connected" goes off only after the cable has been out for 10 seconds, and plugging back in within that time cancels it. Switching it off right after an unplug could make the USB connection hang until a reboot, with File transfer missing on the computer.
+- Plugged into a computer while the phone is locked, USB debugging comes on after you unlock. Before, File transfer could show the phone without its storage.
+- The log says when a check keeps waiting because another apply holds the lock.
+
+**WebUI**
+- The USB Debugging card shows when USB debugging goes off in a few seconds or waits for the unlock.
+- Help: the 10-second delay, the locked phone, and that this mode also ends adb over the network when wireless debugging is off.
+
+---
+
 ## v12
 
 **Module**

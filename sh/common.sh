@@ -36,6 +36,10 @@ FIFO="$RUN_DIR/events"
 LOCK_DIR="$RUN_DIR/locks"
 # adb_enabled=usb: a computer was seen and the cable is still in (usb_cable).
 USB_LATCH="$RUN_DIR/usb-latch"
+# adb_enabled=usb: uptime when the daemon saw the computer go away (usb_watch).
+USB_OFF="$RUN_DIR/usb-off"
+# adb_enabled=usb: USB debugging waits for the unlock (check_keys).
+USB_UNLOCK="$RUN_DIR/usb-unlock"
 CONFIG_LOCK="$LOCK_DIR/config"
 APPLY_LOCK="$LOCK_DIR/apply"
 # Config backups (Export / Import). Internal storage, so a file manager and a
@@ -67,6 +71,18 @@ UDC_DIR="$SYSFS_CLASS/udc"
 USB_POLL=3
 # A computer stays "connected" after the UDC drops to "not attached" this long.
 USB_LATCH_NA=10
+# After the computer is gone, USB debugging goes off only once the cable has
+# been out this long (a replug cancels it). Right after an unplug Android sets
+# the USB functions up again by itself and waits for adbd; turning adb off in
+# that moment made the USB HAL time out and sometimes stick until a reboot.
+USB_OFF_DELAY=10
+# A plug-in while the phone is locked: USB debugging is turned on only after
+# the unlock (an earlier switch starts the file transfer service while locked,
+# and the computer then sees the phone without its storage). The lock is
+# looked up every USB_POLL seconds for USB_LOCK_FAST seconds, then every
+# USB_LOCK_SLOW seconds (one dumpsys each, ~60 ms).
+USB_LOCK_FAST=120
+USB_LOCK_SLOW=15
 
 # Wireless debugging (adb_wifi_enabled=1). Android turns it off at every
 # reboot and network change, and asks on the phone before it allows it on a
@@ -374,6 +390,45 @@ usb_cable() {
   return 0
 }
 
+# usb_off_wait - true while the computer went away less than USB_OFF_DELAY
+# seconds ago (USB_OFF, written by the daemon). Builtins only.
+usb_off_wait() {
+  [ -f "$USB_OFF" ] || return 1
+  _uw=""
+  read -r _uw <"$USB_OFF" 2>/dev/null
+  case "$_uw" in
+    '' | *[!0-9]*)
+      unset _uw
+      return 1 ;;
+  esac
+  now_up
+  if [ $((NOW - _uw)) -lt "$USB_OFF_DELAY" ]; then
+    unset _uw
+    return 0
+  fi
+  unset _uw
+  return 1
+}
+
+# device_locked - true if the current user's lock screen is up (TrustManager
+# deviceLocked=1, what apps see as KeyguardManager.isDeviceLocked()). No
+# answer counts as unlocked. One dumpsys, ~60 ms.
+device_locked() {
+  _dl_out=$(dumpsys trust 2>/dev/null)
+  _dl=1
+  while IFS= read -r _dl_l; do
+    case "$_dl_l" in
+      *"(current)"*"deviceLocked=1"*)
+        _dl=0
+        break ;;
+    esac
+  done <<EOF
+$_dl_out
+EOF
+  unset _dl_out _dl_l
+  return "$_dl"
+}
+
 # _usb_latch <text> - writes the USB latch file (run/, cleared on boot).
 _usb_latch() {
   [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR" 2>/dev/null
@@ -459,14 +514,17 @@ wifi_port() {
 
 # key_want <key> - the value the key should have right now, into WANT.
 # Same as CFG_<key>, except adb_enabled=usb: 1 while a computer is connected,
-# 0 otherwise, and "nodetect" if the cable cannot be seen on this device.
+# 0 otherwise ("hold" = leave it as it is during the USB_OFF_DELAY after an
+# unplug), and "nodetect" if the cable cannot be seen on this device.
 key_want() {
   eval "WANT=\$CFG_$1"
   if [ "$1" = adb_enabled ] && [ "$WANT" = usb ]; then
     usb_cable
     case "$CABLE" in
       1) WANT=1 ;;
-      0) WANT=0 ;;
+      0)
+        WANT=0
+        usb_off_wait && WANT=hold ;;
       *) WANT=nodetect ;;
     esac
   fi
