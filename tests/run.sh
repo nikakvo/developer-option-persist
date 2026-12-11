@@ -896,6 +896,758 @@ done
 check "uninstall.sh: adb_enabled restored" test "$(sget global adb_enabled)" = 0
 check "uninstall.sh: data directory removed" test ! -d "$DOP_DATA_DIR"
 
+# -- More cases --
+# A short write that printf does not report (lossy, above) must not replace
+# module.prop, an export or the mock app cache.
+newcase lossy-more
+cp "$M/module.prop" "$C/module.prop.before"
+lossy 'update_module_prop "Settings unavailable"'
+check "silent short write: update_module_prop keeps module.prop" eval 'cmp -s "$C/module.prop.before" "$M/module.prop" && test -z "$(find "$M" -name "module.prop.tmp.*")"'
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null; printf() { if [ -z "$_lp" ]; then _lp=1; return 0; fi; command printf "$@"; }; cmd_export' "$M/service.sh" 2>/dev/null)
+check "silent short write: --export answers error=write and leaves no file" eval 'outhas rc=1 && outhas error=write && test -z "$(ls -A "$DOP_EXPORT_DIR" 2>/dev/null)"'
+mkdir -p "$DOP_DATA_DIR/run"
+printf 'com.example.alpha 1 1\ncom.example.beta 1 0\n' >"$DOP_DATA_DIR/run/mock-scan"
+cp "$DOP_DATA_DIR/run/mock-scan" "$C/mock-scan.before"
+MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; pm() { echo "package:com.example.alpha versionCode:2"; echo "package:com.example.beta versionCode:2"; }; dumpsys() { echo android.permission.ACCESS_MOCK_LOCATION; }; printf() { [ "$2" = com.example.alpha ] && return 0; command printf "$@"; }; mock_scan' >/dev/null 2>&1
+check "silent short write: mock_scan keeps the mock app cache" eval 'cmp -s "$C/mock-scan.before" "$DOP_DATA_DIR/run/mock-scan" && test ! -e "$DOP_DATA_DIR/run/mock-scan.stamp" && test -z "$(find "$DOP_DATA_DIR" -name "mock-scan.tmp.*")"'
+MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; pm() { echo "package:com.example.alpha versionCode:2"; echo "package:com.example.beta versionCode:2"; }; dumpsys() { echo android.permission.ACCESS_MOCK_LOCATION; }; mock_scan' >/dev/null 2>&1
+check "mock_scan: a full write replaces the mock app cache" eval 'grep -qx "com.example.alpha 2 1" "$DOP_DATA_DIR/run/mock-scan" && grep -qx "com.example.beta 2 1" "$DOP_DATA_DIR/run/mock-scan" && test -e "$DOP_DATA_DIR/run/mock-scan.stamp"'
+
+# A package dump without an answer (package service down) is no "does not
+# ask for mock location": the next scan looks the app up again, and the scan
+# is not marked current. Fakes of pm list and dumpsys package in front of PATH;
+# the file dumpsys-dead makes dumpsys package answer nothing.
+newcase mock-scan-noanswer
+mkdir -p "$C/bin"
+cat >"$C/bin/pm" <<'EOF'
+#!/bin/sh
+if [ "$1 $2" = "list packages" ]; then
+  echo "package:com.example.alpha versionCode:2"
+  echo "package:com.example.beta versionCode:2"
+  exit 0
+fi
+exec "$B/pm" "$@"
+EOF
+cat >"$C/bin/dumpsys" <<'EOF'
+#!/bin/sh
+[ "$1" = package ] || exec "$B/dumpsys" "$@"
+[ -f "$FAKE/dumpsys-dead" ] && exit 0
+echo "Package [$2] (0123abc):"
+[ "$2" = com.example.alpha ] && echo "      android.permission.ACCESS_MOCK_LOCATION"
+exit 0
+EOF
+chmod 755 "$C/bin/pm" "$C/bin/dumpsys"
+: >"$FAKE/dumpsys-dead"
+B="$B" PATH="$C/bin:$PATH" sh "$M/service.sh" --mock-scan >/dev/null 2>&1
+rm -f "$FAKE/dumpsys-dead"
+B="$B" PATH="$C/bin:$PATH" sh "$M/service.sh" --mock-scan >/dev/null 2>&1
+check "mock_scan, no answer from dumpsys once: the next scan finds the mock app" eval 'grep -qx "com.example.alpha 2 1" "$DOP_DATA_DIR/run/mock-scan" && grep -qx "com.example.beta 2 0" "$DOP_DATA_DIR/run/mock-scan"'
+echo 1 >"$C/packages.xml"
+rm -f "$DOP_DATA_DIR/run/mock-scan"
+: >"$FAKE/dumpsys-dead"
+B="$B" PATH="$C/bin:$PATH" MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; PACKAGES_XML=$0; mock_scan; mock_cache_fresh && echo fresh' "$C/packages.xml" >"$C/fresh.out" 2>&1
+check "mock_scan, no answer from dumpsys: the cache is not marked current" eval 'test ! -s "$C/fresh.out" && test -s "$DOP_DATA_DIR/run/mock-scan"'
+
+# A new custom id that held a deleted key must start clean; if its old
+# snapshot cannot be dropped, nothing is added (it would be restored into
+# the new setting).
+newcase custom-reuse-stale
+common 'set_original adb_enabled 1; set_original c1 7; set_touched c1 1; set_touched c9 1' >/dev/null 2>&1
+cp "$DOP_DATA_DIR/original" "$C/original.before"
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null; printf() { [ "$2" = adb_enabled=1 ] && return 0; command printf "$@"; }; cmd_custom_add system example_other 1' "$M/service.sh" 2>/dev/null)
+check "custom-add: a stale snapshot that cannot be dropped adds nothing" eval 'outhas rc=1 && outhas error=write && ! grep -q "^c1 " "$DOP_DATA_DIR/custom" 2>/dev/null && cmp -s "$C/original.before" "$DOP_DATA_DIR/original"'
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null; printf() { [ "$2" = c9 ] && return 0; command printf "$@"; }; cmd_custom_add system example_other 1' "$M/service.sh" 2>/dev/null)
+check "custom-add: a stale managed mark that cannot be cleared adds nothing" eval 'outhas rc=1 && outhas error=write && ! grep -q "^c1 " "$DOP_DATA_DIR/custom" 2>/dev/null'
+OUT=$(svc --custom-add system example_other 1)
+check "custom-add: a reused id starts clean" eval 'outhas rc=0 && outhas id=c1 && ! grep -qx "c1=7" "$DOP_DATA_DIR/original"'
+
+# The WebUI names the folder it could not create.
+newcase export-no-dir
+: >"$C/not-a-dir"
+OUT=$(DOP_EXPORT_DIR="$C/not-a-dir/dop" svc --export)
+check "--export without a usable folder: error=no-dir names the folder" eval 'outhas rc=1 && outhas error=no-dir && outhas "dir=$C/not-a-dir/dop"'
+
+# wifi_net: the network name comes before the BSSID and the IP in
+# `cmd wifi status`, so a name that holds a trusted BSSID (or a short
+# hex string found anywhere in the key store) must not make an untrusted
+# network trusted, and a name that holds an address must not change the
+# one shown.
+wifi_named() { # wifi_named <name> <bssid>
+  printf 'Wifi is enabled\nWifi is connected to "%s"\nWifiInfo: SSID: "%s", BSSID: %s, MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23, Security type: 2\n' "$1" "$1" "$2" >"$FAKE/wifi-status"
+}
+newcase wifi-name
+wifi up aa:bb:cc:00:11:22
+svc --config adb_wifi_enabled 1 >/dev/null
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+wifi_named 'x", BSSID: aa:bb:cc:00:11:22, x' 66:77:88:99:aa:bb
+OUT=$(svc --status)
+check "wifi, untrusted network named after a trusted BSSID: untrusted" outhas WIFI_NET=untrusted
+OUT=$(svc --apply)
+check "wifi, untrusted network named after a trusted BSSID: left off" test "$(sget global adb_wifi_enabled)" = 0
+wifi_named '", BSSID: 1, x' 66:77:88:99:aa:bb
+OUT=$(svc --status)
+check "wifi, untrusted network named with a short BSSID: untrusted" outhas WIFI_NET=untrusted
+OUT=$(svc --apply)
+check "wifi, untrusted network named with a short BSSID: left off" test "$(sget global adb_wifi_enabled)" = 0
+wifi_named Lab 1
+OUT=$(svc --status)
+check "wifi, a BSSID field that is not a whole BSSID: untrusted" outhas WIFI_NET=untrusted
+wifi_named 'x, IP: /198.51.100.7, x' aa:bb:cc:00:11:22
+echo 1 >"$FAKE/settings/global/adb_wifi_enabled"
+echo 37145 >"$FAKE/props/service.adb.tls.port"
+OUT=$(svc --status)
+check "wifi, network named with an address: that address not shown" eval 'outhas WIFI_NET=trusted && outhas WIFI_ADDR='
+# The order of the WifiInfo fields is not fixed: wifi_info <name> <fields>
+# writes a WifiInfo line with the fields as given. A label that occurs more
+# than once (the name holds it) is not read, wherever the name sits.
+wifi_info() {
+  printf 'Wifi is enabled\nWifi is connected to "%s"\nWifiInfo: %s\n' "$1" "$2" >"$FAKE/wifi-status"
+}
+wifi_info Lab 'IP: /192.0.2.23, Security type: 2, BSSID: aa:bb:cc:00:11:22, MAC: 12:34:56:78:9a:bc, SSID: "Lab"'
+OUT=$(svc --status)
+check "wifi, fields in another order: trusted, address shown" eval 'outhas WIFI_NET=trusted && outhas WIFI_ADDR=192.0.2.23:37145'
+wifi_info Lab 'SSID: "Lab", BSSID: aa:bb:cc:00:11:22, MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23, Security type: 2, Supplicant state: COMPLETED, RSSI: -50, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 0, Metered hint: false, score: 60, FQDN: <none>, Provider friendly name: <none>'
+OUT=$(svc --status)
+check "wifi, extra fields after the address: trusted, address shown" eval 'outhas WIFI_NET=trusted && outhas WIFI_ADDR=192.0.2.23:37145'
+wifi_info 'x, BSSID: aa:bb:cc:00:11:22, IP: /198.51.100.7, x' 'BSSID: 66:77:88:99:aa:bb, MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23, SSID: "x, BSSID: aa:bb:cc:00:11:22, IP: /198.51.100.7, x"'
+OUT=$(svc --status)
+check "wifi, name after the fields holds a trusted BSSID: untrusted, no address" eval 'outhas WIFI_NET=untrusted && outhas WIFI_ADDR='
+wifi_info 'x, BSSID: 1, x' 'SSID: "x, BSSID: 1, x", BSSID: aa:bb:cc:00:11:22, MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23'
+OUT=$(svc --status)
+check "wifi, allowed network whose name holds a BSSID label: untrusted" outhas WIFI_NET=untrusted
+wifi_info 'x, BSSID: aa:bb:cc:00:11:22, x' 'SSID: "x, BSSID: aa:bb:cc:00:11:22, x", MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23'
+OUT=$(svc --status)
+check "wifi, no BSSID field, name holds a trusted BSSID: untrusted" outhas WIFI_NET=untrusted
+wifi_info 'x, BSSID: aa:bb:cc:00:11:22, x' 'BSSID: 02:00:00:00:00:00, MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23, SSID: "x, BSSID: aa:bb:cc:00:11:22, x"'
+OUT=$(svc --status)
+check "wifi, BSSID hidden (02:00:00:00:00:00), name after it holds a trusted BSSID: untrusted" outhas WIFI_NET=untrusted
+wifi_info 'x, BSSID: aa:bb:cc:00:11:22, IP: /198.51.100.7, x' 'MAC: 12:34:56:78:9a:bc, Security type: 2'
+OUT=$(svc --status)
+check "wifi, no SSID, BSSID or IP field, name holds both: untrusted, no address" eval 'outhas WIFI_NET=untrusted && outhas WIFI_ADDR='
+wifi_info Lab 'SSID: "Lab", MAC: 12:34:56:78:9a:bc, IP: /192.0.2.23, Security type: 2'
+OUT=$(svc --status)
+check "wifi, no BSSID field: untrusted" outhas WIFI_NET=untrusted
+wifi_info Lab 'SSID: "Lab", BSSID: 02:00:00:00:00:00, IP: /192.0.2.23'
+OUT=$(svc --status)
+check "wifi, BSSID hidden (02:00:00:00:00:00): untrusted" outhas WIFI_NET=untrusted
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+OUT=$(svc --apply)
+check "wifi, BSSID hidden (02:00:00:00:00:00): left off" test "$(sget global adb_wifi_enabled)" = 0
+
+# --wifi-pair-done answers busy when Developer Options could not be hidden
+# again (the apply lock is held), and keeps the window for the next try.
+newcase wifi-pair-busy
+wifi up aa:bb:cc:00:11:22
+svc --config development_settings_enabled 0 >/dev/null
+svc --wifi-pair >/dev/null
+sleep 30 &
+_holder=$!
+mkdir -p "$DOP_DATA_DIR/run/locks/apply"
+echo "$_holder" >"$DOP_DATA_DIR/run/locks/apply/pid"
+OUT=$(svc --wifi-pair-done)
+check "pair done with the apply lock busy: rc=1 error=busy" eval 'outhas rc=1 && outhas error=busy'
+kill "$_holder" 2>/dev/null
+wait "$_holder" 2>/dev/null
+rm -rf "$DOP_DATA_DIR/run/locks/apply"
+OUT=$(svc --status)
+check "pair done with the apply lock busy: window still open" outhas WIFI_PAIR=1
+OUT=$(svc --wifi-pair-done)
+check "pair done again once the lock is free: hidden, window closed" eval 'outhas rc=0 && test "$(sget global development_settings_enabled)" = 0 && test ! -f "$DOP_DATA_DIR/run/wifi-pair"'
+
+# A second --wifi-pair after a window ran out without being closed (daemon
+# stopped) keeps the value from before the first one.
+newcase wifi-pair-expired
+wifi up aa:bb:cc:00:11:22
+svc --config development_settings_enabled skip >/dev/null
+echo 0 >"$FAKE/settings/global/development_settings_enabled"
+svc --wifi-pair >/dev/null
+echo "1 0" >"$DOP_DATA_DIR/run/wifi-pair"
+svc --wifi-pair >/dev/null
+check "pair again after an unclosed window ran out: the value from before kept" eval 'read -r _u _p <"$DOP_DATA_DIR/run/wifi-pair" && test "$_p" = 0'
+svc --wifi-pair-done >/dev/null
+check "pair again after an unclosed window ran out: hidden again when done" test "$(sget global development_settings_enabled)" = 0
+echo "1 1" >"$DOP_DATA_DIR/run/wifi-pair"
+echo 0 >"$FAKE/settings/global/development_settings_enabled"
+svc --wifi-pair >/dev/null
+svc --wifi-pair-done >/dev/null
+check "pair again after an unclosed window ran out and a hand change: the value of now (0) is back" test "$(sget global development_settings_enabled)" = 0
+
+# The daemon closes a window that ran out also when no global key is
+# managed (check_keys has nothing to check then).
+newcase wifi-pair-allskip
+wifi up aa:bb:cc:00:11:22
+for _k in adb_enabled development_settings_enabled extended_power_menu adbinstall adbinput mock_location_app phantom_process_killer; do
+  svc --config "$_k" skip >/dev/null
+done
+echo 0 >"$FAKE/settings/global/development_settings_enabled"
+svc --wifi-pair >/dev/null
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+LIVE_CACHE=0
+load_config
+echo "1 0" >"$PAIR_FILE"
+DG=0
+pair_watch
+echo "due=$DG"
+check_keys "$KEYS_GLOBAL"
+T=1800
+pair_cap
+echo "cap=$T"
+echo "dev=$(settings get global development_settings_enabled)"' "$M/service.sh" 2>&1)
+check "pair, nothing managed: window over - closed by the check" eval 'test ! -f "$DOP_DATA_DIR/run/wifi-pair"'
+check "pair, nothing managed: the value from before (0) is back" outhas dev=0
+check "pair, nothing managed: the wait is not held at 1 s" outhas cap=1800
+
+# --wifi-pair with no pairing screen and the apply lock busy: the window
+# stays, so its end hides Developer Options again.
+newcase wifi-pair-noscreen-busy
+wifi up aa:bb:cc:00:11:22
+svc --config development_settings_enabled 0 >/dev/null
+: >"$FAKE/am-fail"
+sleep 30 &
+_holder=$!
+mkdir -p "$DOP_DATA_DIR/run/locks/apply"
+echo "$_holder" >"$DOP_DATA_DIR/run/locks/apply/pid"
+OUT=$(svc --wifi-pair)
+check "pair, no screen, apply lock busy: error, window kept" eval 'outhas rc=1 && outhas error=no-screen && test -f "$DOP_DATA_DIR/run/wifi-pair"'
+kill "$_holder" 2>/dev/null
+wait "$_holder" 2>/dev/null
+rm -rf "$DOP_DATA_DIR/run/locks/apply" "$FAKE/am-fail"
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+LIVE_CACHE=0
+load_config
+[ -f "$PAIR_FILE" ] && echo "1 0" >"$PAIR_FILE"
+DG=0
+pair_watch
+echo "due=$DG"
+check_keys "$KEYS"
+echo "dev=$(settings get global development_settings_enabled)"' "$M/service.sh" 2>&1)
+check "pair, no screen, apply lock busy: the daemon hides them when the window ends" eval 'outhas due=1 && outhas dev=0'
+
+# A run-out window with Developer Options managed is closed only by a check
+# that covers them: a check of other keys (none of them managed, or a
+# one-shot --config of a secure key) must not drop the window, or nothing
+# would hide Developer Options again.
+newcase wifi-pair-secure-first
+wifi up aa:bb:cc:00:11:22
+svc --config development_settings_enabled 0 >/dev/null
+svc --wifi-pair >/dev/null
+echo "1 0" >"$DOP_DATA_DIR/run/wifi-pair"
+pair_secure() {
+  sh -c 'set -- --status; . "$0" >/dev/null
+LIVE_CACHE=0
+load_config
+check_keys "$KEYS_SECURE"
+DG=0
+pair_watch
+echo "due=$DG"
+[ "$DG" = 1 ] && check_keys "$KEYS_GLOBAL"
+echo "dev=$(settings get global development_settings_enabled)"' "$M/service.sh" 2>&1
+}
+OUT=$(pair_secure)
+check "pair window over, first check of unmanaged secure keys: global keys due, then hidden" eval 'outhas due=1 && outhas dev=0'
+svc --wifi-pair >/dev/null
+echo "1 0" >"$DOP_DATA_DIR/run/wifi-pair"
+svc --config extended_power_menu 0 >/dev/null
+check "pair window over, one-shot --config of a secure key: window kept" test -f "$DOP_DATA_DIR/run/wifi-pair"
+OUT=$(pair_secure)
+check "pair window over, managed secure keys checked first: global keys due, then hidden" eval 'outhas due=1 && outhas dev=0 && test ! -f "$DOP_DATA_DIR/run/wifi-pair"'
+
+# The poll engine with a pairing window open: pair_cap must not clear the
+# loop's config fingerprint, or every tick reloads the config as changed.
+newcase poll-pair
+svc --config development_settings_enabled 0 >/dev/null
+svc --wifi-pair >/dev/null
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+load_config
+[ -n "$CMD_STAT" ] || echo "no-stat"
+POLL=1 RESELECT=0 WAKE=0 _n=0
+on_config_change() { echo reload; }
+process_dirty() { _n=$((_n + 1)); [ "$_n" -lt 3 ] || RESELECT=1; }
+write_state() { :; }
+loop_poll
+echo "ticks=$_n"' "$M/service.sh" 2>&1)
+check "poll engine, pairing window open: the config is not reloaded on every tick" eval '! outhas reload && ! outhas no-stat && outhas ticks=3'
+
+# The boot daemon runs in the boot script's own process, so after an unclean
+# reboot the PID file can name the pid the new boot script gets: that is not
+# a running daemon (daemon_main stubbed; the PID file names this process).
+newcase boot-own-pid
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+daemon_main() { echo daemon-main; }
+echo "$$" >"$PID_FILE"
+boot_flow
+echo boot-end' "$M/service.sh" 2>&1)
+check "boot: a PID file naming the boot script's own pid still starts the daemon" eval 'outhas daemon-main && ! grep -q "started while the daemon is running" "$DOP_DATA_DIR/logs/service.log"'
+
+# The daemon's log stays near its size limit while nothing needs correcting:
+# one real poll tick with the full check due, the settings already in place.
+newcase log-rotate
+svc --config adb_enabled 1 >/dev/null
+_i=1
+while [ "$_i" -lt 3000 ]; do
+  printf 'seed line %04d ..................................................\n' "$_i"
+  _i=$((_i + 1))
+done >>"$DOP_DATA_DIR/logs/service.log"
+echo seed-last >>"$DOP_DATA_DIR/logs/service.log"
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+load_config
+POLL=1 RESELECT=1 WAKE=0 NEXT_FULL=0
+loop_poll
+echo "applied=$APPLIED"' "$M/service.sh" 2>&1)
+check "log over its limit, full check finds nothing to correct: log rotated" eval 'outhas applied=0 && test "$(wc -c <"$DOP_DATA_DIR/logs/service.log")" -lt 131072 && test "$(wc -l <"$DOP_DATA_DIR/logs/service.log")" -lt 3000 && grep -qx seed-last "$DOP_DATA_DIR/logs/service.log"'
+
+# The command-line answers the WebUI and README rely on, for commands and
+# errors no case above checks: --log, --clear-log, --b64cmd, --custom-peek,
+# --custom-names, --import, --custom-add on a full list, --config refusals,
+# --mock-apps and --daemon-start / --daemon-stop.
+newcase cli-log
+mkdir -p "$DOP_DATA_DIR/logs"
+printf 'line one\nline two\nline three\n' >"$DOP_DATA_DIR/logs/service.log"
+OUT=$(svc --log 2)
+check "--log 2: the last two lines" test "$OUT" = "line two
+line three"
+OUT=$(svc --log many)
+check "--log with a non-number: the whole short log" test "$(printf '%s\n' "$OUT" | grep -c '^line ')" = 3
+OUT=$(svc --clear-log)
+check "--clear-log: rc=0, only its own line left" eval 'outhas rc=0 && test "$(wc -l <"$DOP_DATA_DIR/logs/service.log")" -eq 1 && grep -q "Log cleared from the UI" "$DOP_DATA_DIR/logs/service.log"'
+OUT=$(svc --b64cmd)
+check "--b64cmd: names the base64 command" test "$OUT" = base64
+
+newcase cli-custom-read
+OUT=$(svc --custom-peek system screen_off_timeout)
+check "--custom-peek: value and rc=0" eval 'outhas value=30000 && outhas rc=0'
+OUT=$(svc --custom-peek system example_absent)
+check "--custom-peek of an absent setting: value=null" eval 'outhas value=null && outhas rc=0'
+OUT=$(svc --custom-peek prop ro.example.name)
+check "--custom-peek of a prop outside persist.: error=bad-target" eval 'outhas error=bad-target && outhas rc=1'
+OUT=$(svc --custom-peek system 'bad name')
+check "--custom-peek of a bad name: error=bad-target" eval 'outhas error=bad-target && outhas rc=1'
+echo 'cmd: Failure calling service settings: Exception' >"$FAKE/settings/system/example_dead"
+OUT=$(svc --custom-peek system example_dead)
+check "--custom-peek with cmd failure text: error=unreadable" eval 'outhas error=unreadable && outhas rc=1'
+OUT=$(svc --custom-names system)
+check "--custom-names system: name|value lines and rc=0" eval 'outhas "N=screen_off_timeout|30000" && outhas rc=0'
+echo on >"$FAKE/props/persist.example.mode"
+OUT=$(svc --custom-names prop)
+check "--custom-names prop: persist.* only" eval 'outhas "N=persist.example.mode|on" && ! printf "%s\n" "$OUT" | grep -q "^N=sys\." && outhas rc=0'
+OUT=$(svc --custom-names other)
+check "--custom-names of an unknown kind: error=bad-kind" eval 'outhas error=bad-kind && outhas rc=1'
+
+newcase cli-refusals
+OUT=$(svc --import example-missing.txt)
+check "--import of a missing file: error=not-found" eval 'outhas error=not-found && outhas rc=1'
+mkdir -p "$DOP_EXPORT_DIR"
+_i=0
+while [ "$_i" -lt 300 ]; do
+  echo "# padding line $_i of an export that is far too big to be a config file ......"
+  _i=$((_i + 1))
+done >"$DOP_EXPORT_DIR/example-big.txt"
+OUT=$(svc --import example-big.txt)
+check "--import of a file over 16 KB: error=too-big, config untouched" eval 'outhas error=too-big && outhas rc=1 && test ! -f "$DOP_DATA_DIR/config"'
+mkdir -p "$DOP_DATA_DIR"
+_i=1
+while [ "$_i" -le 32 ]; do
+  echo "c$_i system example_setting_$_i 1"
+  _i=$((_i + 1))
+done >"$DOP_DATA_DIR/custom"
+cp "$DOP_DATA_DIR/custom" "$C/custom.before"
+OUT=$(svc --custom-add system example_more 1)
+check "--custom-add with 32 entries: error=full, list unchanged" eval 'outhas error=full && outhas rc=1 && cmp -s "$C/custom.before" "$DOP_DATA_DIR/custom"'
+OUT=$(svc --config adb_enabled usb)
+check "--config adb_enabled usb without a cable state: error=no-usb-detect, not set" eval 'outhas error=no-usb-detect && outhas rc=1 && ! grep -q "^adb_enabled=usb" "$DOP_DATA_DIR/config" 2>/dev/null'
+OUT=$(svc --config mock_location_app com.example.absent)
+check "--config mock_location_app of a missing app: error=not-installed, not set" eval 'outhas error=not-installed && outhas rc=1 && ! grep -q "^mock_location_app=com.example.absent" "$DOP_DATA_DIR/config" 2>/dev/null'
+
+# --import <name> --dry-run (the WebUI's preview before an import): the same
+# checks as the import, nothing written or logged, and its CHANGE lines are
+# exactly what the import then applies. One line is refused by --config's own
+# check (an app that is not installed), one is not a setting at all.
+newcase cli-import-dry
+mkdir -p "$DOP_DATA_DIR/logs" "$DOP_EXPORT_DIR"
+printf 'adb_enabled=0\nprofile=balanced\nlog_level=1\n' >"$DOP_DATA_DIR/config"
+printf 'c1 system screen_off_timeout 30000\n' >"$DOP_DATA_DIR/custom"
+echo "[INFO] example earlier line" >"$DOP_DATA_DIR/logs/service.log"
+printf '%s\n' adb_enabled=1 profile=balanced log_level=2 mock_location_app=com.example.absent example_unknown=1 \
+  'custom=system screen_off_timeout 60000' 'custom=global example_new 5' >"$DOP_EXPORT_DIR/example-dry.txt"
+dry_state() { find "$DOP_DATA_DIR" "$FAKE" -type f -exec cksum {} + 2>/dev/null | sort; }
+dry_state >"$C/state.before"
+OUT=$(svc --import example-dry.txt --dry-run)
+dry_state >"$C/state.after"
+check "--import --dry-run: no file written, no line logged, no setting changed" cmp -s "$C/state.before" "$C/state.after"
+printf '%s\n' "$OUT" | grep '^CHANGE=' >"$C/dry.list"
+printf '%s\n' 'CHANGE=adb_enabled|0|1' 'CHANGE=log_level|1|2' 'CHANGE=system/screen_off_timeout|30000|60000' \
+  'CHANGE=global/example_new|-|5' >"$C/dry.want"
+check "--import --dry-run: the lines that would change, with the value now and the new one" cmp -s "$C/dry.want" "$C/dry.list"
+check "--import --dry-run: counts and dry=1" eval 'outhas changed=4 && outhas same=1 && outhas skipped=2 && outhas dry=1 && outhas rc=0'
+_sum=$(printf '%s\n' "$OUT" | sed -n 's/^sum=//p')
+check "--import --dry-run: sum= of the lines read (sha256)" eval 'printf "%s\n" "$_sum" | grep -qx "[0-9a-f]\{64\}"'
+# The file rewritten while the WebUI shows the list: the import with the list's sum applies nothing.
+cp "$DOP_EXPORT_DIR/example-dry.txt" "$C/dry.file"
+cp "$DOP_DATA_DIR/config" "$C/config.before"
+cp "$DOP_DATA_DIR/custom" "$C/custom.before"
+printf 'engine=poll\n' >>"$DOP_EXPORT_DIR/example-dry.txt"
+OUT=$(svc --import example-dry.txt "$_sum")
+check "--import with the sum of a file changed since: error=changed, nothing applied" eval 'outhas error=changed && outhas rc=1 && cmp -s "$C/config.before" "$DOP_DATA_DIR/config" && cmp -s "$C/custom.before" "$DOP_DATA_DIR/custom"'
+cp "$C/dry.file" "$DOP_EXPORT_DIR/example-dry.txt"
+OUT=$(svc --import example-dry.txt "$_sum")
+dry_applied() {
+  has "$DOP_DATA_DIR/config" adb_enabled=1 && has "$DOP_DATA_DIR/config" log_level=2 &&
+    has "$DOP_DATA_DIR/config" profile=balanced && ! grep -q '^mock_location_app=com.example.absent' "$DOP_DATA_DIR/config" &&
+    grep -qx 'c1 system screen_off_timeout 60000' "$DOP_DATA_DIR/custom" && grep -q '^c2 global example_new 5$' "$DOP_DATA_DIR/custom" &&
+    test "$(grep -c '^c[0-9]' "$DOP_DATA_DIR/custom")" = 2
+}
+check "--import with the dry run's sum: applies exactly the listed changes (changed=4 skipped=2)" eval 'outhas changed=4 && outhas skipped=2 && ! outhas dry=1 && dry_applied'
+# No sha256sum on the device: the dry run answers no sum (so the WebUI does not
+# import), and an import with a sum applies nothing.
+nosum_import() {
+  sh -c 'f=$1 a=$2; set -- --status; . "$0" >/dev/null; resolve_cmd() { return 1; }; cmd_import "$f" "$a"' "$M/service.sh" "$@" 2>&1
+}
+OUT=$(nosum_import example-dry.txt --dry-run)
+check "--import --dry-run without sha256sum: dry=1 rc=0 and no sum= line" eval 'outhas dry=1 && outhas rc=0 && ! printf "%s\n" "$OUT" | grep -q "^sum="'
+cp "$DOP_DATA_DIR/config" "$C/config.before"
+OUT=$(nosum_import example-dry.txt "$_sum")
+check "--import with a sum but without sha256sum: error=changed, nothing applied" eval 'outhas error=changed && outhas rc=1 && cmp -s "$C/config.before" "$DOP_DATA_DIR/config"'
+
+# A backup brought to a fresh install (the WebUI's "after a new ROM"): the export of
+# custom and tuning lines comes back whole, and on the device that wrote it the
+# export lists nothing to change.
+newcase backup-roundtrip
+for _p in 'adb_enabled 1' 'profile battery' 'log_level 2' 'engine poll'; do
+  svc --config $_p >/dev/null
+done
+svc --custom-add system screen_off_timeout 600000 >/dev/null
+svc --custom-add global example_mode 5 >/dev/null
+OUT=$(svc --export)
+_file=$(printf '%s\n' "$OUT" | sed -n 's/^file=//p')
+_src_exp=$DOP_EXPORT_DIR _src_data=$DOP_DATA_DIR
+check "round trip: the export holds the custom and tuning lines" eval 'test -n "$_file" && has "$_src_exp/$_file" "custom=system screen_off_timeout 600000" && has "$_src_exp/$_file" "custom=global example_mode 5" && has "$_src_exp/$_file" profile=battery && has "$_src_exp/$_file" log_level=2 && has "$_src_exp/$_file" engine=poll'
+OUT=$(svc --import "$_file" --dry-run)
+check "round trip: a dry run of the export on the device that wrote it lists nothing" eval 'outhas changed=0 && outhas skipped=0 && outhas dry=1 && ! printf "%s\n" "$OUT" | grep -q "^CHANGE="'
+newcase backup-fresh
+mkdir -p "$DOP_EXPORT_DIR"
+cp "$_src_exp/$_file" "$DOP_EXPORT_DIR/"
+OUT=$(svc --import "$_file")
+check "round trip: import on a fresh install, nothing skipped" eval 'outhas rc=0 && outhas skipped=0'
+check "round trip: the same custom list (kind, name, value)" test "$(cut -d' ' -f2- "$DOP_DATA_DIR/custom" | grep -v '^Custom')" = "$(cut -d' ' -f2- "$_src_data/custom" | grep -v '^Custom')"
+OUT=$(svc --export)
+_file2=$(printf '%s\n' "$OUT" | sed -n 's/^file=//p')
+check "round trip: the fresh install exports the same settings" test "$(grep -v '^#' "$DOP_EXPORT_DIR/$_file2" 2>/dev/null)" = "$(grep -v '^#' "$_src_exp/$_file")"
+
+# A live value over several lines (here a property; a settings value read
+# directly is the same) is answered on one line: its lines are not read as
+# other fields of --status or --custom-peek.
+newcase status-oneline
+mkdir -p "$DOP_DATA_DIR"
+echo 'c1 prop persist.example.mode 5' >"$DOP_DATA_DIR/custom"
+printf '5\nLABEL_adb_enabled=Example\nTYPE_adb_enabled=raw\n' >"$FAKE/props/persist.example.mode"
+OUT=$(svc --status)
+check "--status: a live value over several lines adds no field, shown on one line, not a match" eval '! outhas LABEL_adb_enabled=Example && ! outhas TYPE_adb_enabled=raw && outhas "LIVE_c1=5 LABEL_adb_enabled=Example TYPE_adb_enabled=raw" && outhas MATCH_c1=0'
+OUT=$(svc --custom-peek prop persist.example.mode)
+check "--custom-peek: a value over several lines on one line" eval 'test "$OUT" = "value=5 LABEL_adb_enabled=Example TYPE_adb_enabled=raw
+rc=0"'
+
+# Another setting's value over several lines can hold "<name>=<value>" of a
+# managed one; --status shows the managed setting's real value.
+newcase status-list-twice
+mkdir -p "$DOP_DATA_DIR" "$FAKE/settings/global"
+echo 'c1 global example_timeout 30000' >"$DOP_DATA_DIR/custom"
+echo 30000 >"$FAKE/settings/global/example_timeout"
+printf '1\nexample_timeout=99\n' >"$FAKE/settings/global/zz_example_note"
+OUT=$(svc --status)
+check "--status: a name listed twice in settings list is read directly (its real value)" eval 'outhas LIVE_c1=30000 && outhas MATCH_c1=1'
+
+# System settings are read one by one in --status, not from settings list:
+# a value over several lines there holds a line "<name>=<value>" for a
+# setting that does not exist, or its own first line is the wanted value.
+newcase status-system-direct
+mkdir -p "$DOP_DATA_DIR"
+printf '%s\n' 'c1 system example_absent 7' 'c2 system example_multi 5' >"$DOP_DATA_DIR/custom"
+printf '1\nexample_absent=7\n' >"$FAKE/settings/system/zz_example_note"
+printf '5\nexample\n' >"$FAKE/settings/system/example_multi"
+OUT=$(svc --status)
+check "--status: a system setting that does not exist is null, not a match, whatever another value holds" eval 'outhas LIVE_c1=null && outhas MATCH_c1=0'
+check "--status: a system value over several lines is not a match of its first line" eval 'outhas "LIVE_c2=5 example" && outhas MATCH_c2=0'
+
+# The same for built-in settings in global and secure: a value over several
+# lines is not a match of its first line (the daemon cannot read it), and a
+# planted line does not make an absent setting present.
+newcase status-builtin-direct
+mkdir -p "$DOP_DATA_DIR" "$FAKE/settings/secure"
+svc --config adb_enabled 1 >/dev/null
+svc --config extended_power_menu 1 >/dev/null
+printf '1\nexample\n' >"$FAKE/settings/global/adb_enabled"
+rm -f "$FAKE/settings/secure/extended_power_menu"
+printf '1\nextended_power_menu=1\n' >"$FAKE/settings/secure/aa_example_note"
+OUT=$(svc --status)
+check "--status: a global value over several lines is not a match" eval 'outhas LIVE_adb_enabled=unreadable && outhas MATCH_adb_enabled=0'
+check "--status: a secure setting that does not exist is null, not a match, whatever another value holds" eval 'outhas LIVE_extended_power_menu=null && outhas MATCH_extended_power_menu=0'
+
+# --import --dry-run on a list one short of full: the lines before count, as
+# in the import. A second new target is past the limit, a repeat of a target
+# an earlier line added is that target (same or changed), and a stored one
+# can still change.
+newcase cli-import-dry-full
+mkdir -p "$DOP_DATA_DIR" "$DOP_EXPORT_DIR"
+_i=1
+while [ "$_i" -le 31 ]; do
+  echo "c$_i system example_setting_$_i 1"
+  _i=$((_i + 1))
+done >"$DOP_DATA_DIR/custom"
+printf '%s\n' 'custom=system example_new_a 1' 'custom=system example_new_b 2' 'custom=system example_new_a 1' \
+  'custom=system example_setting_1 9' 'custom=system example_setting_1 9' 'custom=system example_new_c 3' \
+  'custom=system example_new_a 7' >"$DOP_EXPORT_DIR/example-full.txt"
+OUT=$(svc --import example-full.txt --dry-run)
+printf '%s\n' "$OUT" | grep '^CHANGE=' >"$C/dry.list"
+printf '%s\n' 'CHANGE=system/example_new_a|-|1' 'CHANGE=system/example_setting_1|1|9' 'CHANGE=system/example_new_a|1|7' >"$C/dry.want"
+check "--import --dry-run on a list one short of full: the changes the import makes" cmp -s "$C/dry.want" "$C/dry.list"
+check "--import --dry-run on a list one short of full: changed=3 same=2 skipped=2" eval 'outhas changed=3 && outhas same=2 && outhas skipped=2 && outhas dry=1'
+OUT=$(svc --import example-full.txt)
+check "--import on a list one short of full: the counts of its dry run" eval 'outhas changed=3 && outhas same=2 && outhas skipped=2 && outhas rc=0 && grep -q "^c32 system example_new_a 7$" "$DOP_DATA_DIR/custom" && ! grep -q example_new_b "$DOP_DATA_DIR/custom"'
+
+# A live value over several lines reaches the log on one line: its lines are
+# not read as other entries of the log (here one that looks like an error).
+newcase log-oneline
+mkdir -p "$DOP_DATA_DIR"
+echo 'c1 global example_note 5' >"$DOP_DATA_DIR/custom"
+printf '1\n[ERROR] 2026-01-01 00:00:00 example entry\n' >"$FAKE/settings/global/example_note"
+svc --apply >/dev/null
+OUT=$(svc --log 50)
+check "log: a live value over several lines is one entry, the value kept on its line" eval '! printf "%s\n" "$OUT" | grep -q "^\[ERROR\] 2026-01-01" && printf "%s\n" "$OUT" | grep -q "^\[INFO\] .* Captured original c1=1 \[ERROR\] 2026-01-01 00:00:00 example entry$" && printf "%s\n" "$OUT" | grep -q "^\[INFO\] .* c1: 1 \[ERROR\] 2026-01-01 00:00:00 example entry -> 5$"'
+
+# --mock-apps answers from the cache and starts a scan, and --daemon-start
+# starts a daemon: both leave the caller's cgroups (daemon_detach), so they
+# are not run as root, like the event engine case above.
+if [ "$(id -u)" = 0 ]; then
+  skip "--mock-apps and --daemon-start / --daemon-stop (runs as root: daemon_detach would move this run into other cgroups)"
+else
+  newcase cli-mock-apps
+  mkdir -p "$DOP_DATA_DIR/run" "$FAKE/appops"
+  : >"$FAKE/appops/com.example.holder"
+  printf 'com.example.cached 1 1\ncom.example.nomock 1 0\n' >"$DOP_DATA_DIR/run/mock-scan"
+  OUT=$(svc --mock-apps)
+  check "--mock-apps: holder, config and a scan started" eval 'outhas HOLDER=com.example.holder && outhas CONFIG=skip && outhas SCAN=running && outhas rc=0'
+  check "--mock-apps: cached mock apps and the holder offered, others not" eval 'outhas APP=com.example.cached && outhas APP=com.example.holder && ! outhas APP=com.example.nomock'
+
+  newcase cli-daemon
+  OUT=$(svc --daemon-stop)
+  check "--daemon-stop without a daemon: daemon=stopped rc=0" eval 'outhas daemon=stopped && outhas rc=0'
+  OUT=$(svc --daemon-start)
+  _dp=$(cat "$DOP_DATA_DIR/run/daemon.pid" 2>/dev/null)
+  _bg=$_dp
+  check "--daemon-start: daemon=started rc=0" eval 'outhas daemon=started && outhas rc=0 && test -n "$_dp"'
+  OUT=$(svc --daemon-start)
+  check "--daemon-start again: daemon=already-running" eval 'outhas daemon=already-running && outhas rc=0'
+  OUT=$(svc --daemon-stop)
+  check "--daemon-stop: daemon=stopped rc=0, the daemon gone" eval 'outhas daemon=stopped && outhas rc=0 && gone $_dp'
+  [ -n "$_dp" ] && kill "$_dp" 2>/dev/null
+  _bg=""
+fi
+
+# The daemon puts back a setting changed behind its back. Event engine: a
+# watcher line for settings_global.xml makes the global keys due (without one
+# the change stays until the full check); the stand-in inotifyd execs tail -f,
+# so the watcher pid the daemon stops is the tail itself.
+if [ "$(id -u)" = 0 ]; then
+  skip "event engine correction (runs as root: daemon_detach would move this run into other cgroups)"
+elif ! printf 'x\n' | sh -c 'read -t 1 _v 2>/dev/null && [ "$_v" = x ]' 2>/dev/null; then
+  skip "event engine correction (this sh has no read -t)"
+else
+  newcase events-correct
+  svc --config adb_enabled 1 >/dev/null
+  mkdir -p "$C/sys" "$C/prop"
+  : >"$C/ev"
+  printf '#!/bin/sh\nexec tail -f "%s"\n' "$C/ev" >"$C/inotifyd"
+  sh -c '_i=$1 _s=$2 _p=$3; set -- --status; . "$0" >/dev/null; CMD_INOTIFYD="sh $_i"; SETTINGS_DIR=$_s; PROP_DIR=$_p; daemon_main' \
+    "$M/service.sh" "$C/inotifyd" "$C/sys" "$C/prop" >/dev/null 2>&1 &
+  _dp=$!
+  _bg=$_dp
+  _i=0
+  while ! grep -q '^MODE=events' "$DOP_DATA_DIR/run/state" 2>/dev/null && [ "$_i" -lt 50 ]; do
+    sleep 0.2
+    _i=$((_i + 1))
+  done
+  _wp=$(cat "$DOP_DATA_DIR/run/watcher.pid" 2>/dev/null)
+  _bg="$_dp $_wp"
+  check "event engine correction: daemon and watcher running" eval 'grep -q "^MODE=events" "$DOP_DATA_DIR/run/state" && test -n "$_wp"'
+  echo 0 >"$FAKE/settings/global/adb_enabled"
+  sleep 2
+  check "event engine correction: no watcher line - the change stays until the full check" test "$(sget global adb_enabled)" = 0
+  printf 'y\t%s\tsettings_global.xml\n' "$C/sys" >>"$C/ev"
+  _i=0
+  while [ "$(sget global adb_enabled)" != 1 ] && [ "$_i" -lt 50 ]; do
+    sleep 0.2
+    _i=$((_i + 1))
+  done
+  check "event engine correction: a settings_global.xml line - adb_enabled put back to 1" eval 'test "$(sget global adb_enabled)" = 1 && grep -q "adb_enabled: 0 -> 1" "$DOP_DATA_DIR/logs/service.log"'
+  # A config line: the config file edited directly (--config would apply the
+  # value itself), then a watcher line for it makes the daemon reload and apply.
+  sed 's/^adb_enabled=1$/adb_enabled=0/' "$DOP_DATA_DIR/config" >"$C/config.new"
+  mv -f "$C/config.new" "$DOP_DATA_DIR/config"
+  printf 'w\t%s\tconfig\n' "$DOP_DATA_DIR" >>"$C/ev"
+  _i=0
+  while [ "$(sget global adb_enabled)" != 0 ] && [ "$_i" -lt 50 ]; do
+    sleep 0.2
+    _i=$((_i + 1))
+  done
+  check "event engine correction: a config line - the new adb_enabled=0 applied" eval 'has "$DOP_DATA_DIR/config" adb_enabled=0 && test "$(sget global adb_enabled)" = 0'
+  svc --daemon-stop >/dev/null
+  _i=0
+  while ! gone $_dp $_wp && [ "$_i" -lt 25 ]; do
+    sleep 0.2
+    _i=$((_i + 1))
+  done
+  check "event engine correction: --daemon-stop leaves no daemon or watcher" gone $_dp $_wp
+  kill $_bg 2>/dev/null
+  wait "$_dp" 2>/dev/null
+  _bg=""
+fi
+
+# Poll engine: one real tick of loop_poll (the full check not due) compares
+# the files' mtimes; a new mtime of settings_global.xml makes the global keys
+# due, the same mtime does not. The change comes during the tick's sleep.
+newcase poll-correct
+svc --config adb_enabled 1 >/dev/null
+: >"$C/global.xml"
+for _t in 1 0; do
+  touch -t 200001010000 "$C/global.xml"
+  OUT=$(sh -c '_tc_xml=$1 _tc_new=$2; set -- --status; . "$0" >/dev/null
+load_config
+[ -n "$CMD_STAT" ] || echo "no-stat"
+SETTINGS_GLOBAL_XML=$_tc_xml
+sleep() { echo 0 >"$FAKE/settings/global/adb_enabled"; [ "$_tc_new" = 0 ] || touch "$_tc_xml"; }
+POLL=0 RESELECT=1 WAKE=0 DG=0 DS=0 DP=0 DA=0 DUE_G=0 DUE_S=0 DUE_P=0 DUE_A=0 NEXT_FULL=2000000000
+loop_poll
+echo "adb=$(settings get global adb_enabled)"' "$M/service.sh" "$C/global.xml" "$_t" 2>&1)
+  if [ "$_t" = 1 ]; then
+    check "poll engine correction: settings_global.xml with a new mtime - adb_enabled put back to 1" eval '! outhas no-stat && outhas adb=1'
+  else
+    check "poll engine correction: settings_global.xml with the same mtime - not checked before the full check" eval '! outhas no-stat && outhas adb=0'
+  fi
+done
+
+# Restore Original and uninstall.sh carry two copies of the same restore
+# rules (uninstall.sh runs without sh/common.sh). The same seed, once through
+# --restore and once through uninstall.sh, ends in the same fake device:
+# built-in keys (mock app, animation scale, stay-awake, a property) and custom
+# keys (system text, a property with a comma, an empty value, an absent key).
+par_seed() {
+  mkdir -p "$FAKE/settings/secure" "$FAKE/appops"
+  echo abc >"$FAKE/settings/system/example_mode"
+  echo "a,b" >"$FAKE/props/persist.example.list"
+  echo >"$FAKE/settings/system/example_empty"
+  : >"$FAKE/pkgs/com.example.old"
+  : >"$FAKE/pkgs/com.example.new"
+  : >"$FAKE/appops/com.example.old"
+  svc --config adb_enabled 1 >/dev/null
+  svc --config development_settings_enabled 0 >/dev/null
+  svc --config adbinstall 1 >/dev/null
+  svc --config window_animation_scale 0.5 >/dev/null
+  svc --config stay_on_while_plugged_in 1 >/dev/null
+  svc --config phantom_process_killer 0 >/dev/null
+  svc --config mock_location_app com.example.new >/dev/null
+  svc --custom-add system example_mode xyz >/dev/null
+  svc --custom-add prop persist.example.list c,d >/dev/null
+  svc --custom-add system example_empty 5 >/dev/null
+  svc --custom-add global example_absent 7 >/dev/null
+}
+par_state() {
+  (cd "$FAKE" && find settings props appops -type f | sort | while IFS= read -r _f; do
+    printf '%s=%s\n' "$_f" "$(cat "$_f")"
+  done) | grep -v '^props/sys\.boot_completed='
+}
+newcase parity-restore
+par_seed
+svc --restore >/dev/null
+par_state >"$W/parity-restore"
+newcase parity-uninstall
+par_seed
+sh "$M/uninstall.sh" >/dev/null 2>&1
+_i=0
+while [ -d "$DOP_DATA_DIR" ] && [ "$_i" -lt 50 ]; do
+  sleep 0.2
+  _i=$((_i + 1))
+done
+par_state >"$W/parity-uninstall"
+check "--restore and uninstall.sh: the same device state" cmp -s "$W/parity-restore" "$W/parity-uninstall"
+check "--restore and uninstall.sh: values back, Developer Options visible, new keys removed, the old mock app" eval 'has "$W/parity-restore" settings/global/adb_enabled=0 && has "$W/parity-restore" settings/global/development_settings_enabled=1 && has "$W/parity-restore" settings/system/example_mode=abc && has "$W/parity-restore" props/persist.example.list=a,b && has "$W/parity-restore" props/persist.security.adbinstall= && has "$W/parity-restore" appops/com.example.old= && ! grep -q -e "^settings/global/example_absent=" -e "^settings/global/window_animation_scale=" -e "^settings/global/stay_on_while_plugged_in=" -e "^appops/com.example.new=" "$W/parity-restore"'
+
+# --snapshot (New Snapshot) takes the live value of each key the module has
+# written as its new original, so Restore Original puts today's values back.
+# A key the module never wrote gets no original; an unreadable value keeps
+# the old one.
+newcase snapshot
+svc --config adb_enabled 1 >/dev/null
+svc --config development_settings_enabled 1 >/dev/null
+svc --config window_animation_scale 0.5 >/dev/null
+svc --config stay_on_while_plugged_in 1 >/dev/null
+echo 0.75 >"$FAKE/settings/global/window_animation_scale"
+echo abc >"$FAKE/settings/global/stay_on_while_plugged_in"
+OUT=$(svc --snapshot)
+check "--snapshot: rc=0 snapped=2 unreadable=1 failed=0" eval 'outhas rc=0 && outhas snapped=2 && outhas unreadable=1 && outhas failed=0'
+check "--snapshot: the live values are the new originals" eval 'has "$DOP_DATA_DIR/original" adb_enabled=1 && has "$DOP_DATA_DIR/original" window_animation_scale=0.75'
+check "--snapshot: an unreadable value keeps its old original" has "$DOP_DATA_DIR/original" stay_on_while_plugged_in=null
+check "--snapshot: a key the module never wrote gets no original" eval '! grep -q "^development_settings_enabled=" "$DOP_DATA_DIR/original"'
+OUT=$(svc --restore)
+check "--restore after --snapshot: the snapshot values back, the unreadable key's old original" eval 'outhas rc=0 && test "$(sget global adb_enabled)" = 1 && test "$(sget global window_animation_scale)" = 0.75 && test ! -e "$FAKE/settings/global/stay_on_while_plugged_in"'
+
+# Two --export runs within the same second (date stubbed to one second):
+# two files with distinct names, the first not replaced, the second importable.
+newcase export-same-second
+mkdir -p "$C/bin"
+printf '#!/bin/sh\n[ "$1" = "+%%Y%%m%%d-%%H%%M%%S" ] && { echo 20261110-183000; exit 0; }\nexec %s "$@"\n' "$(command -v date)" >"$C/bin/date"
+chmod 755 "$C/bin/date"
+svc --config adb_enabled 1 >/dev/null
+_o1=$(PATH="$C/bin:$PATH" svc --export)
+svc --config adb_enabled 0 >/dev/null
+_o2=$(PATH="$C/bin:$PATH" svc --export)
+_f1=$(printf '%s\n' "$_o1" | sed -n 's/^file=//p')
+_f2=$(printf '%s\n' "$_o2" | sed -n 's/^file=//p')
+check "--export twice in one second: both rc=0, two distinct file names" eval 'printf "%s\n" "$_o1" | grep -qx rc=0 && printf "%s\n" "$_o2" | grep -qx rc=0 && test -n "$_f1" && test -n "$_f2" && test "$_f1" != "$_f2"'
+check "--export twice in one second: the first file kept, each with its own config" eval 'has "$DOP_EXPORT_DIR/$_f1" adb_enabled=1 && has "$DOP_EXPORT_DIR/$_f2" adb_enabled=0'
+OUT=$(svc --import "$_f2" --dry-run)
+check "--export twice in one second: the second file is listed and importable" eval 'svc --backups | grep -q "^BACKUP=$_f2|" && outhas rc=0 && outhas dry=1'
+
+# Two --export runs at the same moment (date stubbed to one second; the
+# first "created" time stamp waits a second, so both have chosen a name
+# before either file is in place): both saved under their own name, whole.
+newcase export-concurrent
+mkdir -p "$C/bin"
+printf '#!/bin/sh\ncase "$1" in\n"+%%Y%%m%%d-%%H%%M%%S") echo 20261110-183000; exit 0 ;;\n"+%%Y-%%m-%%d %%H:%%M:%%S") [ -e "%s/ts1" ] || { : >"%s/ts1"; sleep 1; } ;;\nesac\nexec %s "$@"\n' \
+  "$C" "$C" "$(command -v date)" >"$C/bin/date"
+chmod 755 "$C/bin/date"
+svc --config adb_enabled 1 >/dev/null
+PATH="$C/bin:$PATH" svc --export >"$C/o1" &
+_p1=$!
+PATH="$C/bin:$PATH" svc --export >"$C/o2" &
+_p2=$!
+wait "$_p1" "$_p2"
+_f1=$(sed -n 's/^file=//p' "$C/o1")
+_f2=$(sed -n 's/^file=//p' "$C/o2")
+check "--export twice at once: both rc=0, two distinct file names" eval 'grep -qx rc=0 "$C/o1" && grep -qx rc=0 "$C/o2" && test -n "$_f1" && test -n "$_f2" && test "$_f1" != "$_f2"'
+check "--export twice at once: both files whole" eval 'has "$DOP_EXPORT_DIR/$_f1" engine=auto && has "$DOP_EXPORT_DIR/$_f2" engine=auto && test "$(wc -l <"$DOP_EXPORT_DIR/$_f1")" = "$(wc -l <"$DOP_EXPORT_DIR/$_f2")"'
+check "--export twice at once: no export lock or temp file left" eval 'test ! -e "$DOP_DATA_DIR/run/locks/export" && test -z "$(ls -A "$DOP_EXPORT_DIR" | grep "^\.")"'
+
+# --apply starts a daemon when none runs (cmd_daemon_start), so cases above
+# leave daemons behind: each is stopped by --daemon-stop of its own case, all
+# at once, so none outlives the run.
+_dl=""
+for _c in "$W"/case/*; do
+  [ -f "$_c/data/run/daemon.pid" ] || continue
+  read -r _p <"$_c/data/run/daemon.pid" || continue
+  case "$_p" in '' | *[!0-9]*) continue ;; esac
+  _dl="$_dl $_p"
+  FAKE=$_c/fake DOP_DATA_DIR=$_c/data DOP_EXPORT_DIR=$_c/export DOP_SYSFS=$_c/fake/sys \
+    DOP_ADB_KEYSTORE=$_c/fake/adb_temp_keys.xml sh "$_c/mod/dev-options-persist/service.sh" --daemon-stop >/dev/null 2>&1 &
+done
+wait
+# a daemon that needed kill -9 can take a moment to go
+_i=0
+while ! gone $_dl && [ "$_i" -lt 25 ]; do
+  sleep 0.2
+  _i=$((_i + 1))
+done
+check "no daemon of a case left running after the cases" gone $_dl
+
 # -- WebUI toasts for service.sh answers (tests/webui-toasts.js) --
 if command -v node >/dev/null 2>&1; then
   node "$REPO/tests/webui-toasts.js" >"$W/ui.out" 2>&1

@@ -98,6 +98,8 @@ check_keys() {
     for _ck_k in $1; do
       eval "RES_$_ck_k=skip"
     done
+    # A pairing window that ran out is closed here too.
+    pair_due "$1" && pair_end
     refresh_status
     unset _ck_k _ck_want _ck_need
     return 0
@@ -112,7 +114,7 @@ check_keys() {
     log_info "Apply lock free again after $((NOW - BUSY_SINCE))s"
   fi
   BUSY_SINCE=0 BUSY_LOGGED=0
-  [ -f "$PAIR_FILE" ] && ! pair_active && pair_end
+  pair_due "$1" && pair_end
   _ck_fresh=0
   for _ck_k in $1; do
     eval "_ck_want=\$CFG_$_ck_k"
@@ -315,6 +317,14 @@ check_keys() {
   refresh_status
   unset _ck_k _ck_want _ck_prev _ck_old _ck_need _ck_fresh _ck_cfg _ck_now
   return 0
+}
+
+# pair_due <keys> - a pairing window ran out and this check covers Developer
+# Options, so closing it here also hides them again. A check of other keys
+# leaves the file: pair_watch keeps the global keys due until one closes it.
+pair_due() {
+  case " $1 " in *" development_settings_enabled "*) ;; *) return 1 ;; esac
+  [ -f "$PAIR_FILE" ] && ! pair_active
 }
 
 # refresh_status - Not Working if any key failed; Working once every managed
@@ -520,10 +530,11 @@ pair_watch() {
 pair_cap() {
   [ -f "$PAIR_FILE" ] || return 0
   pair_active
-  _pc=$((PAIR_UNTIL - NOW))
-  [ "$_pc" -lt 1 ] && _pc=1
-  [ "$T" -gt "$_pc" ] && T=$_pc
-  unset _pc
+  # Not _pc: loop_poll keeps the config fingerprint there.
+  _pcc=$((PAIR_UNTIL - NOW))
+  [ "$_pcc" -lt 1 ] && _pcc=1
+  [ "$T" -gt "$_pcc" ] && T=$_pcc
+  unset _pcc
   return 0
 }
 
@@ -538,6 +549,7 @@ process_dirty() {
       DUE_A=$((NOW + CD_FAST))
       NEXT_FULL=$((NOW + FULL))
       log_debug "Full verification"
+      log_rotate
     }
     return 0
   fi
@@ -910,33 +922,51 @@ cmd_snapshot() {
 }
 
 # --export - writes the current config (managed keys + tuning, already
-# validated by load_config) to EXPORT_DIR/dop-config-<date>.txt.
+# validated by load_config) to EXPORT_DIR/dop-config-<date>.txt (-2, -3 ... within
+# the same second; the export lock keeps two exports at once off one name).
 cmd_export() {
   load_config
   if ! mkdir -p "$EXPORT_DIR" 2>/dev/null || [ ! -d "$EXPORT_DIR" ]; then
     log_error "Export: cannot create $EXPORT_DIR"
     echo "error=no-dir"
+    echo "dir=$EXPORT_DIR"
     echo "rc=1"
     return 1
   fi
-  _ce_name="dop-config-$(date '+%Y%m%d-%H%M%S' 2>/dev/null).txt"
+  if ! lock_acquire "$LOCK_DIR/export" 5; then
+    log_error "Export: another export is still running - not saved"
+    echo "error=write"
+    echo "rc=1"
+    return 1
+  fi
+  _ce_base="dop-config-$(date '+%Y%m%d-%H%M%S' 2>/dev/null)"
+  _ce_name="$_ce_base.txt"
+  _ce_i=1
+  while [ -e "$EXPORT_DIR/$_ce_name" ]; do
+    _ce_i=$((_ce_i + 1))
+    _ce_name="$_ce_base-$_ce_i.txt"
+  done
   _ce_tmp="$EXPORT_DIR/.$_ce_name.tmp"
+  # Lines are counted like the other writers do: a short file is no export.
+  _ce_ok=1
+  _ce_n=0
   {
-    printf '# Dev Options Persist config export\n'
-    printf '# version '; module_version; printf '\n'
-    printf '# created %s\n' "$(_ts)"
+    printf '# Dev Options Persist config export\n' && _ce_n=$((_ce_n + 1)) || _ce_ok=0
+    printf '# version '; module_version; printf '\n' && _ce_n=$((_ce_n + 1)) || _ce_ok=0
+    printf '# created %s\n' "$(_ts)" && _ce_n=$((_ce_n + 1)) || _ce_ok=0
     for _ce_k in $BASE_KEYS; do
       eval "_ce_v=\$CFG_$_ce_k"
-      printf '%s=%s\n' "$_ce_k" "$_ce_v"
+      printf '%s=%s\n' "$_ce_k" "$_ce_v" && _ce_n=$((_ce_n + 1)) || _ce_ok=0
     done
     for _ce_k in $CUSTOM_KEYS; do
       key_info "$_ce_k"
       eval "_ce_v=\$CFG_$_ce_k"
-      printf 'custom=%s %s %s\n' "$KIND" "$TARGET" "$_ce_v"
+      printf 'custom=%s %s %s\n' "$KIND" "$TARGET" "$_ce_v" && _ce_n=$((_ce_n + 1)) || _ce_ok=0
     done
-    printf 'profile=%s\nlog_level=%s\nengine=%s\n' "$CFG_profile" "$CFG_log_level" "$CFG_engine"
+    printf 'profile=%s\nlog_level=%s\nengine=%s\n' "$CFG_profile" "$CFG_log_level" "$CFG_engine" && _ce_n=$((_ce_n + 3)) || _ce_ok=0
   } >"$_ce_tmp" 2>/dev/null
-  if [ -s "$_ce_tmp" ] && mv -f "$_ce_tmp" "$EXPORT_DIR/$_ce_name" 2>/dev/null; then
+  if [ "$_ce_ok" -eq 1 ] && [ -s "$_ce_tmp" ] && _lines_ok "$_ce_tmp" "$_ce_n" &&
+    mv -f "$_ce_tmp" "$EXPORT_DIR/$_ce_name" 2>/dev/null; then
     log_info "Export: config saved to $EXPORT_DIR/$_ce_name"
     echo "file=$_ce_name"
     echo "dir=$EXPORT_DIR"
@@ -949,7 +979,8 @@ cmd_export() {
     echo "rc=1"
     _ce_rc=1
   fi
-  unset _ce_name _ce_tmp _ce_k _ce_v
+  lock_release "$LOCK_DIR/export"
+  unset _ce_name _ce_base _ce_i _ce_tmp _ce_k _ce_v _ce_ok _ce_n
   return "$_ce_rc"
 }
 
@@ -976,6 +1007,10 @@ cmd_backups() {
 # --import <file name> - reads a config file from EXPORT_DIR and applies
 # every valid line through --config, so each value gets the same checks as a
 # tap in the WebUI. Invalid or unknown lines are skipped and logged.
+# --import <file name> --dry-run - the same checks, but nothing is written or
+# logged: each line that would change is listed as CHANGE=<key>|<now>|<new>,
+# and sum=<sha256 of the lines read>. --import <file name> <sum> imports only
+# when the file still gives those lines (else error=changed).
 cmd_import() {
   case "$1" in
     '' | *[!A-Za-z0-9._-]* | .*)
@@ -983,6 +1018,8 @@ cmd_import() {
       echo "rc=1"
       return 1 ;;
   esac
+  _ci_dry=0 _ci_sum="" _ci_name=$1
+  if [ "$2" = --dry-run ]; then _ci_dry=1; _log() { :; }; log_sep() { :; }; else _ci_sum=$2; fi
   _ci_f="$EXPORT_DIR/$1"
   if [ ! -f "$_ci_f" ]; then
     echo "error=not-found"
@@ -1048,24 +1085,44 @@ cmd_import() {
     fi
     _ci_pairs="$_ci_pairs $_ci_k=$_ci_v"
   done <"$_ci_f"
+  # The sum covers what is applied below, so a file changed after the dry run is refused.
+  if [ "$_ci_dry" = 1 ] || [ -n "$_ci_sum" ]; then
+    _ci_h=$(resolve_cmd sha256sum) && _ci_h=$(printf '%s\n%s\n' "$_ci_pairs" "$_ci_cust" | $_ci_h 2>/dev/null)
+    _ci_h=${_ci_h%% *}
+    case "$_ci_h" in *[!0-9a-f]*) _ci_h="" ;; esac
+    [ "${#_ci_h}" -eq 64 ] || _ci_h=""
+    if [ "$_ci_dry" = 0 ] && [ "$_ci_h" != "$_ci_sum" ]; then
+      log_warn "Import: $_ci_name changed since its list was shown - nothing imported"
+      echo "error=changed"
+      echo "rc=1"
+      unset _ci_f _ci_set _ci_same _ci_bad _ci_pairs _ci_l _ci_k _ci_v _ci_ok _t _ci_cust _ci_dry _ci_sum _ci_name _ci_h
+      return 1
+    fi
+  fi
 
   # Applied after reading, so the file is closed before any write.
   for _ci_p in $_ci_pairs; do
     _ci_k=${_ci_p%%=*}
     _ci_v=${_ci_p#*=}
-    load_config
+    [ "$_ci_dry" = 1 ] || load_config
     eval "_ci_cur=\$CFG_$_ci_k"
     if [ "$_ci_cur" = "$_ci_v" ]; then
       _ci_same=$((_ci_same + 1))
       continue
     fi
-    case "$(cmd_config "$_ci_k" "$_ci_v")" in
-      *rc=0*) _ci_set=$((_ci_set + 1)) ;;
+    case "$(cmd_config "$_ci_k" "$_ci_v" "$_ci_dry")" in
+      *rc=0*)
+        _ci_set=$((_ci_set + 1))
+        [ "$_ci_dry" = 1 ] && echo "CHANGE=$_ci_k|$_ci_cur|$_ci_v" && eval "CFG_$_ci_k=\$_ci_v" ;;
       *)
         log_warn "Import: $_ci_k=$_ci_v not applied on this device"
         _ci_bad=$((_ci_bad + 1)) ;;
     esac
   done
+  # A dry run writes nothing, so it keeps what the lines before would have
+  # added (_ci_dadd: " kind|target|value", the last one counts) and how many
+  # new targets that is (_ci_dn, counted against the list's limit).
+  _ci_dadd="" _ci_dn=0
   for _ci_p in $_ci_cust; do
     # "|" quoted: unquoted, mksh reads it as a pattern alternative.
     _ci_kind=${_ci_p%%"|"*}
@@ -1074,17 +1131,38 @@ cmd_import() {
     _ci_t=${_ci_t%"|"*}
     load_config
     _ci_have=0
+    _ci_now=-
+    _ci_st=0
     for _ci_k in $CUSTOM_KEYS; do
       key_info "$_ci_k"
       eval "_ci_cur=\$CFG_$_ci_k"
+      [ "$KIND" = "$_ci_kind" ] && [ "$TARGET" = "$_ci_t" ] && _ci_now=$_ci_cur _ci_st=1
       [ "$KIND" = "$_ci_kind" ] && [ "$TARGET" = "$_ci_t" ] && [ "$_ci_cur" = "$_ci_v" ] && _ci_have=1
     done
+    case "$_ci_dadd" in
+      *" $_ci_kind|$_ci_t|"*)
+        _ci_now=${_ci_dadd##*" $_ci_kind|$_ci_t|"}
+        _ci_now=${_ci_now%% *}
+        _ci_st=1 _ci_have=0
+        [ "$_ci_now" = "$_ci_v" ] && _ci_have=1 ;;
+    esac
     if [ "$_ci_have" -eq 1 ]; then
       _ci_same=$((_ci_same + 1))
       continue
     fi
-    case "$(cmd_custom_add "$_ci_kind" "$_ci_t" "$_ci_v")" in
-      *rc=0*) _ci_set=$((_ci_set + 1)) ;;
+    # A target an earlier line added is there: changing it passes the checks.
+    case "$_ci_dadd" in
+      *" $_ci_kind|$_ci_t|"*) _ci_r=rc=0 ;;
+      *) _ci_r=$(cmd_custom_add "$_ci_kind" "$_ci_t" "$_ci_v" "$_ci_dry" "$_ci_dn") ;;
+    esac
+    case "$_ci_r" in
+      *rc=0*)
+        _ci_set=$((_ci_set + 1))
+        if [ "$_ci_dry" = 1 ]; then
+          echo "CHANGE=$_ci_kind/$_ci_t|$_ci_now|$_ci_v"
+          [ "$_ci_st" = 0 ] && _ci_dn=$((_ci_dn + 1))
+          _ci_dadd="$_ci_dadd $_ci_kind|$_ci_t|$_ci_v"
+        fi ;;
       *)
         log_warn "Import: custom $_ci_kind/$_ci_t=$_ci_v not added"
         _ci_bad=$((_ci_bad + 1)) ;;
@@ -1094,9 +1172,10 @@ cmd_import() {
   echo "changed=$_ci_set"
   echo "same=$_ci_same"
   echo "skipped=$_ci_bad"
+  [ "$_ci_dry" = 1 ] && echo "dry=1" && [ -n "$_ci_h" ] && echo "sum=$_ci_h"
   echo "rc=0"
   unset _ci_f _ci_set _ci_same _ci_bad _ci_pairs _ci_l _ci_k _ci_v _ci_ok _ci_p _ci_cur _t \
-    _ci_cust _ci_kind _ci_t _ci_have
+    _ci_cust _ci_kind _ci_t _ci_have _ci_dry _ci_now _ci_sum _ci_name _ci_h _ci_dadd _ci_dn _ci_st _ci_r
   return 0
 }
 
@@ -1165,6 +1244,8 @@ cmd_custom_add() {
   done
   _cca_new=0
   if [ -z "$_cca_id" ]; then
+    # a dry run: <5> new keys added by the lines before count as stored
+    [ "$4" = 1 ] && _cca_n=$((_cca_n + ${5:-0})) _cca_max=$((_cca_max + ${5:-0}))
     if [ "$_cca_n" -ge "$CUSTOM_MAX" ] || [ "$_cca_max" -ge 999 ]; then
       echo "error=full"
       echo "rc=1"
@@ -1174,6 +1255,8 @@ cmd_custom_add() {
     _cca_id="c$((_cca_max + 1))"
     _cca_new=1
   fi
+  # a dry run (--import --dry-run) ends after the checks
+  [ "$4" = 1 ] && echo "rc=0" && return 0
   # A new id may have been used by a deleted key: start it clean, so its
   # snapshot is taken fresh right before the first write. Without the apply
   # lock that cannot be done, so nothing is added.
@@ -1184,8 +1267,15 @@ cmd_custom_add() {
       unset _cca_id _cca_max _cca_n _cca_k _cca_num _cca_new
       return 1
     fi
-    set_touched "$_cca_id" 0
-    drop_original "$_cca_id"
+    # Its old managed mark or snapshot would stay with the new setting.
+    if ! set_touched "$_cca_id" 0 || ! drop_original "$_cca_id"; then
+      lock_release "$APPLY_LOCK"
+      log_error "Custom: $_cca_id could not be cleared - nothing added"
+      echo "error=write"
+      echo "rc=1"
+      unset _cca_id _cca_max _cca_n _cca_k _cca_num _cca_new
+      return 1
+    fi
   fi
   if ! write_custom "" "$_cca_id" "$1" "$2" "$3"; then
     [ "$_cca_new" -eq 1 ] && lock_release "$APPLY_LOCK"
@@ -1234,7 +1324,8 @@ cmd_custom_peek() {
       unset _cp_v
       return 1 ;;
   esac
-  printf 'value=%s\n' "$_cp_v"
+  one_line "$_cp_v"
+  printf 'value=%s\n' "$ONE_LINE"
   echo "rc=0"
   unset _cp_v
 }
@@ -1347,6 +1438,8 @@ cmd_config() {
     echo "rc=1"
     return 1
   fi
+  # a dry run (--import --dry-run) ends after the checks
+  [ "$3" = 1 ] && echo "rc=0" && return 0
 
   write_cfg "$1" "$2" || {
     echo "rc=1"
@@ -1464,8 +1557,12 @@ cmd_wifi_pair() {
   load_config
   read_live development_settings_enabled || LIVE=""
   _wp_prev=$LIVE
-  # A window already open keeps the value from before the first one.
-  pair_active && _wp_prev=$PAIR_PREV
+  # A window already open keeps the value from before the first one; so
+  # does one that ran out unclosed while Developer Options are still shown
+  # (changed by hand since then, the value of now counts).
+  if pair_active || [ "$LIVE" = 1 ]; then
+    [ -n "$PAIR_PREV" ] && _wp_prev=$PAIR_PREV
+  fi
   now_up
   [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR" 2>/dev/null
   if ! printf '%s %s\n' "$((NOW + PAIR_WINDOW))" "$_wp_prev" >"$PAIR_FILE" 2>/dev/null; then
@@ -1478,8 +1575,7 @@ cmd_wifi_pair() {
     --es :settings:show_fragment com.android.settings.development.WirelessDebuggingFragment 2>&1)
   case "$_wp_out" in
     *Error* | *rror:* | *Exception*)
-      pair_end
-      check_keys development_settings_enabled || true
+      pair_close || true
       log_warn "Pairing: the Wireless debugging screen could not be opened"
       echo "error=no-screen"
       echo "rc=1"
@@ -1492,11 +1588,27 @@ cmd_wifi_pair() {
   return 0
 }
 
+# pair_close - closes the pairing window and hides Developer Options again.
+# When that check cannot run (apply busy), the window stays, so a later
+# --wifi-pair-done or the window's end hides them.
+pair_close() {
+  _pcl_w=$(cat "$PAIR_FILE" 2>/dev/null)
+  pair_end
+  if check_keys development_settings_enabled; then
+    unset _pcl_w
+    return 0
+  fi
+  printf '%s\n' "$_pcl_w" >"$PAIR_FILE" 2>/dev/null
+  unset _pcl_w
+  return 1
+}
+
 cmd_wifi_pair_done() {
   load_config
-  if [ -f "$PAIR_FILE" ]; then
-    pair_end
-    check_keys development_settings_enabled || true
+  if [ -f "$PAIR_FILE" ] && ! pair_close; then
+    echo "error=busy"
+    echo "rc=1"
+    return 1
   fi
   echo "rc=0"
   return 0
@@ -1521,7 +1633,10 @@ cmd_status() {
       _st_wait=unlock
     fi
   fi
-  live_cache_fill
+  # Each value is read directly, not from `settings list`: a value over
+  # several lines there passes for another setting's line, or for its own
+  # value cut to the first line, and --status would show a match the daemon
+  # never sees.
   for _st_k in $KEYS; do
     eval "_st_want=\$CFG_$_st_k"
     key_want "$_st_k"
@@ -1533,6 +1648,9 @@ cmd_status() {
       _st_live="unreadable"
       _st_ok=0
     fi
+    # On one line (one_line); MATCH is unchanged: no wanted value has a space.
+    one_line "$_st_live"
+    _st_live=$ONE_LINE
     printf 'CFG_%s=%s\n' "$_st_k" "$_st_want"
     printf 'WANT_%s=%s\n' "$_st_k" "$_st_now"
     printf 'LIVE_%s=%s\n' "$_st_k" "$_st_live"
@@ -1687,7 +1805,9 @@ cmd_b64cmd() {
 
 # ── Boot flow ─────────────────────────────────────────────────────────────────
 boot_flow() {
-  if daemon_is_running; then
+  # The daemon runs in this process: a PID file left by an unclean reboot
+  # can name the pid this boot script got.
+  if daemon_is_running && [ "$(daemon_pid)" != "$$" ]; then
     log_warn "service.sh started while the daemon is running (pid $(daemon_pid)) - ignored"
     return 0
   fi
@@ -1743,7 +1863,7 @@ case "$1" in
   --snapshot) cmd_snapshot ;;
   --export) cmd_export ;;
   --backups) cmd_backups ;;
-  --import) cmd_import "$2" ;;
+  --import) cmd_import "$2" "$3" ;;
   --custom-add) cmd_custom_add "$2" "$3" "$4" ;;
   --custom-del) cmd_custom_del "$2" ;;
   --custom-peek) cmd_custom_peek "$2" "$3" ;;

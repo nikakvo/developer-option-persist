@@ -492,12 +492,12 @@ engine=auto</pre>
     ├── daemon.pid    <span class="cm">cleared on boot</span>
     ├── watcher.pid   <span class="cm">cleared on boot</span>
     ├── events        <span class="cm">FIFO between inotifyd and the daemon, cleared on boot</span>
-    ├── locks/        <span class="cm">apply, config and scan locks, cleared on boot</span>
+    ├── locks/        <span class="cm">apply, config, export and scan locks, cleared on boot</span>
     ├── usb-latch     <span class="cm">a computer was seen on this cable (usb mode), cleared on boot</span>
     ├── usb-off       <span class="cm">when the computer went away (usb mode, 10 s delay), cleared on boot</span>
     ├── usb-unlock    <span class="cm">USB debugging waits for the unlock (usb mode), cleared on boot</span>
     ├── wifi-pair     <span class="cm">pairing window: Developer Options shown until it ends</span>
-    ├── mock-scan     <span class="cm">per-app scan results (package, version, 0/1)</span>
+    ├── mock-scan     <span class="cm">per-app scan results (package, version, 0/1, ? = no answer yet)</span>
     └── mock-scan.stamp  <span class="cm">packages.xml state the scan matches</span></pre>
   <p>Nothing mutable lives in the module directory, because a module update replaces it wholesale.</p>
 </div>
