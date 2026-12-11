@@ -1578,24 +1578,71 @@ async function doExport() {
 }
 
 async function doImport(name) {
-  if (!confirm('Load the settings from ' + name + '?\n' +
-               'Every value is checked first; lines that are not valid are skipped.')) return;
   var btns = document.querySelectorAll('.backup-btn');
   btns.forEach(function (b) { b.disabled = true; });
   try {
-    var out = parseKV(await svc('--import ' + shq(name), 120000));
+    // A dry run first: the confirm lists what the file would change (one
+    // line per setting), and nothing is applied before the tap on OK.
+    var pre = await svc('--import ' + shq(name) + ' --dry-run', 120000);
+    var p = parseKV(pre);
+    if (p.rc !== '0' || p.dry !== '1') {
+      showToast(p.error === 'too-big' ? 'Not a config file (too big)'
+        : (p.error === 'not-found' ? 'File not found' : 'Import failed'), 'err');
+      return;
+    }
+    var seen = {}, order = [], again = false;
+    pre.split('\n').forEach(function (l) {
+      if (l.indexOf('CHANGE=') !== 0) return;
+      var f = l.slice(7).split('|');
+      if (seen[f[0]]) { seen[f[0]][1] = f[2]; again = true; } else { seen[f[0]] = [f[1], f[2]]; order.push(f[0]); }
+    });
+    // The list reads like the cards: the card's name, and its words for a config value.
+    // Each value keeps its own word; anything else is shown as it is.
+    // A custom setting (<kind>/<target>) may hold "-" or "skip" as its value:
+    // only a "-" now of one that is not stored yet means new.
+    var stored = function (k) {
+      return ((STATUS && STATUS.CUSTOM_KEYS) || '').split(' ').some(function (id) {
+        return id && (STATUS['KIND_' + id] + '/' + STATUS['TARGET_' + id]) === k;
+      });
+    };
+    var shown = function (k, v, now) {
+      var t = STATUS && STATUS['TYPE_' + k];
+      if (k.indexOf('/') > 0) return now && v === '-' && !stored(k) ? 'new' : v;
+      if (v === '-') return 'new';
+      if (v === 'skip') return 'not managed';
+      if (k === 'development_settings_enabled') return v === '0' ? 'hidden' : (v === '1' ? 'visible' : v);
+      if (k === 'adb_enabled' && v === 'usb') return 'only while a computer is connected';
+      if (t === 'bool' || t === 'stay' || t === 'fflag') return v === '0' ? 'off' : (v === '1' ? 'on' : v);
+      if (t === 'anim') return v === '0' ? 'off' : (/^[0-9.]+$/.test(v) ? v + 'x' : v);
+      return v;
+    };
+    var label = function (k) { return (STATUS && STATUS['LABEL_' + k]) || k; };
+    var lines = order.map(function (k) { return label(k) + ': ' + shown(k, seen[k][0], true) + ' \u2192 ' + shown(k, seen[k][1], false); });
+    var skipped = p.skipped && p.skipped !== '0' ? p.skipped + ' line(s) not valid here, skipped' : '';
+    if (!lines.length) {
+      showToast('Nothing to change in ' + name + (skipped ? ' · ' + skipped : ''), skipped ? 'err' : 'ok');
+      return;
+    }
+    // The import applies only what this list shows (its sum); no sum, no import.
+    if (!/^[0-9a-f]{64}$/.test(p.sum || '')) { showToast('Cannot check the file here - nothing imported', 'err'); return; }
+    if (!confirm('Load the settings from ' + name + '? These change:\n\n' + lines.join('\n') +
+                 (again ? '\n\nThe file sets some of them more than once (last value shown).' : '') +
+                 (skipped ? '\n\n' + skipped + '.' : ''))) return;
+    var out = parseKV(await svc('--import ' + shq(name) + ' ' + shq(p.sum), 120000));
     if (out.rc === '0') {
       showToast('Imported · ' + out.changed + ' changed' +
         (out.skipped !== '0' ? ' · ' + out.skipped + ' skipped (see log)' : ''),
         out.skipped !== '0' ? 'err' : 'ok');
     } else {
-      showToast(out.error === 'too-big' ? 'Not a config file (too big)'
-        : (out.error === 'not-found' ? 'File not found' : 'Import failed'), 'err');
+      showToast(out.error === 'changed' ? 'The file changed after the list - nothing imported'
+        : (out.error === 'too-big' ? 'Not a config file (too big)'
+        : (out.error === 'not-found' ? 'File not found' : 'Import failed')), 'err');
     }
   } catch (e) {
     showToast('Error: ' + (e.message || e), 'err');
+  } finally {
+    btns.forEach(function (b) { b.disabled = false; });
   }
-  btns.forEach(function (b) { b.disabled = false; });
   await refreshStatus();
   await loadBackups();
   await loadLogs();
@@ -1646,6 +1693,13 @@ async function loadLogs() {
   }
 }
 
+// The level is the tag a log line starts with; the same text later in the
+// line is part of the message (a value read from the system, for example).
+function logLevel(line) {
+  var m = /^\[(INFO|WARN|ERROR|DEBUG)\]/.exec(line);
+  return m ? m[1] : '';
+}
+
 function renderLogs() {
   var body = document.getElementById('logBody');
   // Newest lines first. At the top the view shows new lines as they come;
@@ -1656,14 +1710,9 @@ function renderLogs() {
     body.innerHTML = '<span class="log-empty">no log entries</span>';
     return;
   }
-  var levels = ['INFO', 'WARN', 'ERROR', 'DEBUG'];
   var filtered = rawLines.filter(function (line) {
-    var t = line.trim();
-    if (t === '' || t.indexOf('===') === 0) return true;
-    for (var i = 0; i < levels.length; i++) {
-      if (line.indexOf('[' + levels[i] + ']') >= 0) return activeFilters.has(levels[i]);
-    }
-    return true;
+    var lv = logLevel(line);
+    return lv ? activeFilters.has(lv) : true;
   });
   if (!filtered.length) {
     body.innerHTML = '<span class="log-empty">nothing matches the filters</span>';
@@ -1671,11 +1720,7 @@ function renderLogs() {
   }
   filtered.reverse();
   body.innerHTML = filtered.map(function (line) {
-    var cls = 'INFO';
-    if (line.indexOf('[WARN]') >= 0) cls = 'WARN';
-    if (line.indexOf('[ERROR]') >= 0) cls = 'ERROR';
-    if (line.indexOf('[DEBUG]') >= 0) cls = 'DEBUG';
-    return '<span class="log-line ' + cls + '">' + esc(line) + '</span>';
+    return '<span class="log-line ' + (logLevel(line) || 'INFO') + '">' + esc(line) + '</span>';
   }).join('\n');
   body.scrollTop = atTop ? 0 : Math.max(0, body.scrollHeight - fromBottom);
 }

@@ -458,25 +458,47 @@ wifi_net() {
     *"Wifi is"*) unset _wn; return 0 ;;
     *) WIFI_NET=unknown; unset _wn; return 0 ;;
   esac
+  # The network name (any text) is in both lines and can hold "BSSID: " or
+  # "IP: /", and the order of the WifiInfo fields is not fixed: a field is
+  # read from the first WifiInfo line only, and only when its label occurs
+  # once from "is connected to" to the end of that line. Only a whole BSSID
+  # is looked up in the key store.
+  _wo="" _wl=""
   case "$_wn" in
-    *"BSSID: "*)
-      WIFI_BSSID=${_wn#*BSSID: }
-      WIFI_BSSID=${WIFI_BSSID%%,*}
-      WIFI_BSSID=${WIFI_BSSID%%"$_NL"*} ;;
+    *"is connected to"*"${_NL}WifiInfo: "*)
+      _wo=${_wn#*"is connected to"}
+      _wl=${_wo#*"${_NL}WifiInfo: "}
+      _wl=${_wl%%"$_NL"*}
+      _wo=${_wo%%"${_NL}WifiInfo: "*} ;;
   esac
-  case "$_wn" in
-    *"IP: /"*)
-      WIFI_IP=${_wn#*IP: /}
-      WIFI_IP=${WIFI_IP%%,*}
-      WIFI_IP=${WIFI_IP%%"$_NL"*} ;;
+  case "$_wo $_wl" in
+    *"BSSID: "*"BSSID: "*) ;;
+    *)
+      case "$_wl" in
+        *"BSSID: "*)
+          WIFI_BSSID=${_wl#*BSSID: }
+          WIFI_BSSID=${WIFI_BSSID%%,*} ;;
+      esac ;;
+  esac
+  case "$_wo $_wl" in
+    *"IP: /"*"IP: /"*) ;;
+    *)
+      case "$_wl" in
+        *"IP: /"*)
+          WIFI_IP=${_wl#*IP: /}
+          WIFI_IP=${WIFI_IP%%,*} ;;
+      esac ;;
   esac
   case "$WIFI_IP" in *[!0-9.]* | '') WIFI_IP="" ;; esac
   WIFI_NET=untrusted
+  _wh='[0-9A-Fa-f][0-9A-Fa-f]'
   case "$WIFI_BSSID" in
-    '' | *[!0-9A-Fa-f:]* | 02:00:00:00:00:00 | 00:00:00:00:00:00) WIFI_BSSID="" ;;
-    *) grep -qiF "$WIFI_BSSID" "$ADB_KEYSTORE" 2>/dev/null && WIFI_NET=trusted ;;
+    02:00:00:00:00:00 | 00:00:00:00:00:00) WIFI_BSSID="" ;;
+    $_wh:$_wh:$_wh:$_wh:$_wh:$_wh)
+      grep -qiF "$WIFI_BSSID" "$ADB_KEYSTORE" 2>/dev/null && WIFI_NET=trusted ;;
+    *) WIFI_BSSID="" ;;
   esac
-  unset _wn
+  unset _wn _wo _wl _wh
   return 0
 }
 
@@ -720,7 +742,9 @@ read_live() {
   return 1
 }
 
-# Live cache, used only by --status (the WebUI refresh). Instead of one
+# Live cache. Nothing calls it any more: --status reads each value directly,
+# because a value over several lines in `settings list` can pass for another
+# setting's line. It was used only by --status (the WebUI refresh). Instead of one
 # `settings get` per key (a `cmd` call costs 13-30 ms each), it reads
 # `settings list <ns>` once per namespace that has keys and keeps only the
 # lines of the managed keys (grep does the filtering: a shell read loop over
@@ -730,8 +754,8 @@ read_live() {
 #
 # live_cache_fill - call after load_config. Sets LIVE_CACHE=1.
 # live_cache_get - for the key set by key_info: sets LIVE_RAW from the cache
-# and returns 0, or returns 1 when that namespace could not be listed (then
-# read_live falls back to a direct read).
+# and returns 0, or returns 1 when that namespace could not be listed or
+# names the key twice (then read_live falls back to a direct read).
 LIVE_CACHE=0
 _NL='
 '
@@ -792,6 +816,10 @@ live_cache_get() {
   [ "$_lc_ok" = 1 ] || return 1
   eval "_lc_c=\$LC_$KIND"
   case "$_lc_c" in
+    *"$_NL$TARGET="*"$_NL$TARGET="*)
+      # Twice: the list has a value over several lines that holds this
+      # name; the direct read tells the real one.
+      return 1 ;;
     *"$_NL$TARGET="*)
       # Last line wins, like a settings file read top to bottom.
       LIVE_RAW=${_lc_c##*"$_NL$TARGET="}
@@ -908,9 +936,24 @@ LOG_LEVEL_VAL=1
 
 _ts() { date '+%Y-%m-%d %H:%M:%S' 2>/dev/null; }
 
+# one_line <text> - ONE_LINE: the text with each line break as a space. A
+# value read from the system can span lines, and printed as it is its lines
+# would be read as other NAME=value fields of an answer, or as other entries
+# of the log.
+one_line() {
+  ONE_LINE=$1
+  while :; do
+    case "$ONE_LINE" in
+      *"$_NL"*) ONE_LINE="${ONE_LINE%%"$_NL"*} ${ONE_LINE#*"$_NL"}" ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
 _log() {
   [ -d "$LOG_DIR" ] || mkdir -p "$LOG_DIR" 2>/dev/null
-  printf '[%s] %s %s\n' "$1" "$(_ts)" "$2" >>"$LOG_FILE" 2>/dev/null
+  one_line "$2"
+  printf '[%s] %s %s\n' "$1" "$(_ts)" "$ONE_LINE" >>"$LOG_FILE" 2>/dev/null
 }
 
 log_error() { _log ERROR "$*"; return 0; }
@@ -1446,11 +1489,13 @@ set_original() {
   return "$_so_rc"
 }
 
-# drop_original <key> - removes the key's line from the snapshot.
+# drop_original <key> - removes the key's line from the snapshot. Returns 1
+# if the snapshot could not be rewritten.
 drop_original() {
   [ -f "$ORIGINAL_FILE" ] || return 0
   _do_tmp="$ORIGINAL_FILE.tmp.$$"
   _do_ok=1
+  _do_rc=0
   _do_n=0
   while IFS= read -r _do_l || [ -n "$_do_l" ]; do
     case "$_do_l" in
@@ -1459,9 +1504,9 @@ drop_original() {
     esac
   done <"$ORIGINAL_FILE" >"$_do_tmp" 2>/dev/null
   chmod 600 "$_do_tmp" 2>/dev/null
-  if [ "$_do_ok" -eq 1 ] && _lines_ok "$_do_tmp" "$_do_n" && mv -f "$_do_tmp" "$ORIGINAL_FILE" 2>/dev/null; then :; else rm -f "$_do_tmp" 2>/dev/null; fi
+  if [ "$_do_ok" -eq 1 ] && _lines_ok "$_do_tmp" "$_do_n" && mv -f "$_do_tmp" "$ORIGINAL_FILE" 2>/dev/null; then :; else rm -f "$_do_tmp" 2>/dev/null; _do_rc=1; fi
   unset _do_n _do_tmp _do_l _do_ok
-  return 0
+  return "$_do_rc"
 }
 
 # is_touched <key> - the module has written this key and still manages it.
@@ -1613,20 +1658,23 @@ update_module_prop() {
   _up_new="$_up_base - $1"
   if [ "$_up_new" != "$_up_cur" ]; then
     _up_tmp="$MODULE_PROP.tmp.$$"
+    _up_ok=1
+    _up_n=0
     while IFS= read -r _up_l; do
       case "$_up_l" in
-        description=*) printf 'description=%s\n' "$_up_new" ;;
-        *) printf '%s\n' "$_up_l" ;;
+        description=*) printf 'description=%s\n' "$_up_new" && _up_n=$((_up_n + 1)) || _up_ok=0 ;;
+        *) printf '%s\n' "$_up_l" && _up_n=$((_up_n + 1)) || _up_ok=0 ;;
       esac
     done <"$MODULE_PROP" >"$_up_tmp" 2>/dev/null
-    if [ -s "$_up_tmp" ]; then
+    # A short module.prop (full /data) would lose the module's id or name.
+    if [ "$_up_ok" -eq 1 ] && [ -s "$_up_tmp" ] && _lines_ok "$_up_tmp" "$_up_n"; then
       mv -f "$_up_tmp" "$MODULE_PROP" 2>/dev/null
       log_debug "module.prop status -> $1"
     else
       rm -f "$_up_tmp" 2>/dev/null
     fi
   fi
-  unset _up_cur _up_base _up_new _up_tmp _up_l _up_s _up_ifs
+  unset _up_cur _up_base _up_new _up_tmp _up_l _up_s _up_ifs _up_ok _up_n
   return 0
 }
 
@@ -1712,7 +1760,7 @@ wait_for_settings() {
 # therefore incremental: `pm list packages -3 --show-versioncode` gives every
 # user app with its version in one call, and only apps that are new or whose
 # version changed are dumped again. Results are kept per package in
-# MOCK_CACHE ("<pkg> <versionCode> <0|1>"); MOCK_STAMP holds the packages.xml
+# MOCK_CACHE ("<pkg> <versionCode> <0|1|?>"); MOCK_STAMP holds the packages.xml
 # mtime:size the cache matches, which makes the freshness check one stat.
 # Mock location apps are never system apps.
 MOCK_CACHE="$RUN_DIR/mock-scan"
@@ -1782,24 +1830,43 @@ mock_scan() {
         fi
       done <"$MOCK_CACHE"
     fi
-    if [ -z "$_ms_hit" ]; then
-      if dumpsys package "$_ms_p" 2>/dev/null |
-        grep -c 'android\.permission\.ACCESS_MOCK_LOCATION' | grep -qv '^0$'; then
-        _ms_hit=1
-      else
-        _ms_hit=0
-      fi
+    if [ "$_ms_hit" != 0 ] && [ "$_ms_hit" != 1 ]; then
+      # No answer (package service down) is "?", not 0: looked up again.
+      _ms_hit=$(dumpsys package "$_ms_p" 2>/dev/null | (
+        IFS= read -r _ms_l || [ -n "$_ms_l" ] || { echo '?'; exit 0; }
+        if { printf '%s\n' "$_ms_l"; cat; } |
+          grep -c 'android\.permission\.ACCESS_MOCK_LOCATION' | grep -qv '^0$'; then
+          echo 1
+        else
+          echo 0
+        fi
+      )
+    )
     fi
     printf '%s %s %s\n' "$_ms_p" "$_ms_v" "$_ms_hit"
   done >"$_ms_tmp"
 
-  if [ -s "$_ms_tmp" ]; then
+  # One line per valid package, counted like the other writers do: a short
+  # cache (full /data) would hide apps until the next package change.
+  _ms_n=$(printf '%s\n' "$_ms_list" | {
+    _ms_c=0
+    while read -r _ms_a _; do
+      valid_pkg "${_ms_a#package:}" && _ms_c=$((_ms_c + 1))
+    done
+    echo "$_ms_c"
+  })
+  if [ -s "$_ms_tmp" ] && _lines_ok "$_ms_tmp" "$_ms_n"; then
     mv -f "$_ms_tmp" "$MOCK_CACHE"
-    printf '%s\n' "$_ms_stamp" >"$MOCK_STAMP"
+    # An app without an answer: not current, the next look scans again.
+    if grep -q ' ?$' "$MOCK_CACHE"; then
+      rm -f "$MOCK_STAMP"
+    else
+      printf '%s\n' "$_ms_stamp" >"$MOCK_STAMP"
+    fi
   fi
   rm -f "$_ms_tmp" 2>/dev/null
   rm -rf "$MOCK_SCAN_LOCK"
-  unset _ms_stamp _ms_list _ms_tmp _ms_o
+  unset _ms_stamp _ms_list _ms_tmp _ms_o _ms_n _ms_c _ms_a
   return 0
 }
 
