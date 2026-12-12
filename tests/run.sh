@@ -768,7 +768,6 @@ check "pair, not managed, visible before: stays visible" test "$(sget global dev
 svc --config development_settings_enabled 0 >/dev/null
 svc --wifi-pair >/dev/null
 OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
-LIVE_CACHE=0
 load_config
 T=1800 DG=0
 pair_cap
@@ -797,7 +796,6 @@ newcase wifi-daemon
 wifi up aa:bb:cc:00:11:22
 svc --config adb_wifi_enabled 1 >/dev/null
 OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
-LIVE_CACHE=0 # as in the daemon
 load_config
 WIFI_UP_LAST=1
 WIFI_ARM=0
@@ -1082,7 +1080,6 @@ done
 echo 0 >"$FAKE/settings/global/development_settings_enabled"
 svc --wifi-pair >/dev/null
 OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
-LIVE_CACHE=0
 load_config
 echo "1 0" >"$PAIR_FILE"
 DG=0
@@ -1113,7 +1110,6 @@ kill "$_holder" 2>/dev/null
 wait "$_holder" 2>/dev/null
 rm -rf "$DOP_DATA_DIR/run/locks/apply" "$FAKE/am-fail"
 OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
-LIVE_CACHE=0
 load_config
 [ -f "$PAIR_FILE" ] && echo "1 0" >"$PAIR_FILE"
 DG=0
@@ -1134,7 +1130,6 @@ svc --wifi-pair >/dev/null
 echo "1 0" >"$DOP_DATA_DIR/run/wifi-pair"
 pair_secure() {
   sh -c 'set -- --status; . "$0" >/dev/null
-LIVE_CACHE=0
 load_config
 check_keys "$KEYS_SECURE"
 DG=0

@@ -492,6 +492,8 @@ wifi_net() {
   case "$WIFI_IP" in *[!0-9.]* | '') WIFI_IP="" ;; esac
   WIFI_NET=untrusted
   _wh='[0-9A-Fa-f][0-9A-Fa-f]'
+  # _wh is a pattern on purpose: a BSSID is six pairs of hex digits.
+  # shellcheck disable=SC2254
   case "$WIFI_BSSID" in
     02:00:00:00:00:00 | 00:00:00:00:00:00) WIFI_BSSID="" ;;
     $_wh:$_wh:$_wh:$_wh:$_wh:$_wh)
@@ -660,11 +662,7 @@ read_live() {
   LIVE_RAW=""
   case "$KIND" in
     global | secure | system)
-      if [ "$LIVE_CACHE" = 1 ] && live_cache_get; then
-        :
-      else
-        LIVE_RAW=$(settings get "$KIND" "$TARGET" 2>/dev/null)
-      fi ;;
+      LIVE_RAW=$(settings get "$KIND" "$TARGET" 2>/dev/null) ;;
     prop)
       LIVE_RAW=$(getprop "$TARGET" 2>/dev/null) ;;
     appop)
@@ -742,94 +740,8 @@ read_live() {
   return 1
 }
 
-# Live cache. Nothing calls it any more: --status reads each value directly,
-# because a value over several lines in `settings list` can pass for another
-# setting's line. It was used only by --status (the WebUI refresh). Instead of one
-# `settings get` per key (a `cmd` call costs 13-30 ms each), it reads
-# `settings list <ns>` once per namespace that has keys and keeps only the
-# lines of the managed keys (grep does the filtering: a shell read loop over
-# hundreds of lines is slower than the calls it saves). Properties are still
-# read one by one: getprop is cheap and a full dump is not. The daemon never
-# uses the cache: it must see the value of the moment.
-#
-# live_cache_fill - call after load_config. Sets LIVE_CACHE=1.
-# live_cache_get - for the key set by key_info: sets LIVE_RAW from the cache
-# and returns 0, or returns 1 when that namespace could not be listed or
-# names the key twice (then read_live falls back to a direct read).
-LIVE_CACHE=0
 _NL='
 '
-
-# _lc_raw <ns> <grep alternatives> - prints the wanted lines of
-# `settings list <ns>` and a last line "__rc=<exit code>". '.' in a name
-# matches any character here; harmless, the lookup compares the exact name.
-# The exit code rides along so that a dead settings service (cmd's failure
-# text, non-zero exit) is not taken for "all keys absent".
-_lc_raw() {
-  { settings list "$1" 2>/dev/null; echo "__rc=$?"; } |
-    grep -E "^($2)=|^__rc=|Failure calling"
-}
-
-# _lc_set <ns> <output of _lc_raw> - fills LC_<ns> and LC_OK_<ns>.
-_lc_set() {
-  case "$2" in
-    *'Failure calling'*) return 0 ;;
-    *"__rc=0") ;;
-    *) return 0 ;;
-  esac
-  eval "LC_$1=\$_NL\$2\$_NL"
-  eval "LC_OK_$1=1"
-}
-
-live_cache_fill() {
-  LC_global=""
-  LC_secure=""
-  LC_system=""
-  LC_OK_global=0
-  LC_OK_secure=0
-  LC_OK_system=0
-  _lc_wg=""
-  _lc_ws=""
-  _lc_wy=""
-  for _lc_k in $KEYS; do
-    key_info "$_lc_k"
-    case "$KIND" in
-      global) _lc_wg="$_lc_wg${_lc_wg:+|}$TARGET" ;;
-      secure) _lc_ws="$_lc_ws${_lc_ws:+|}$TARGET" ;;
-      system) _lc_wy="$_lc_wy${_lc_wy:+|}$TARGET" ;;
-    esac
-  done
-  [ -n "$_lc_wg" ] && _lc_set global "$(_lc_raw global "$_lc_wg")"
-  [ -n "$_lc_ws" ] && _lc_set secure "$(_lc_raw secure "$_lc_ws")"
-  [ -n "$_lc_wy" ] && _lc_set system "$(_lc_raw system "$_lc_wy")"
-  LIVE_CACHE=1
-  unset _lc_k _lc_wg _lc_ws _lc_wy
-  return 0
-}
-
-live_cache_get() {
-  case "$KIND" in
-    global | secure | system) ;;
-    *) return 1 ;;
-  esac
-  eval "_lc_ok=\$LC_OK_$KIND"
-  [ "$_lc_ok" = 1 ] || return 1
-  eval "_lc_c=\$LC_$KIND"
-  case "$_lc_c" in
-    *"$_NL$TARGET="*"$_NL$TARGET="*)
-      # Twice: the list has a value over several lines that holds this
-      # name; the direct read tells the real one.
-      return 1 ;;
-    *"$_NL$TARGET="*)
-      # Last line wins, like a settings file read top to bottom.
-      LIVE_RAW=${_lc_c##*"$_NL$TARGET="}
-      LIVE_RAW=${LIVE_RAW%%"$_NL"*} ;;
-    *)
-      # Not in the list = absent setting, which `settings get` reads as null.
-      LIVE_RAW=null ;;
-  esac
-  return 0
-}
 
 # set_live <key> <value> - writes a config value. set_raw <key> <raw>
 # writes exactly what the system stores (used by Restore Original). "null"

@@ -1528,9 +1528,10 @@ async function doAction(type) {
 }
 
 // ── Backup (Export / Import) ─────────────────────────────────────────────────
-// "dop-config-20261110-183000.txt" -> "2026-11-10 18:30:00"
+// "dop-config-20261110-183000.txt" (or "...-183000-2.txt", a second export
+// in the same second) -> "2026-11-10 18:30:00"
 function backupWhen(name) {
-  var m = /^dop-config-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.txt$/.exec(name);
+  var m = /^dop-config-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-\d+)?\.txt$/.exec(name);
   return m ? m[1] + '-' + m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5] + ':' + m[6] : '';
 }
 

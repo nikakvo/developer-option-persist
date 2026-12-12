@@ -229,5 +229,11 @@ function customForm(kind, target, value) {
   expectThat('Log: the INFO filter shows the [INFO] line as INFO, and not the [WARN] line that holds "[INFO]"',
     logHtml === '<span class="log-line INFO">[INFO] 2026-01-01 00:00:00 Captured original c1=1 [ERROR] example</span>', logHtml);
 
+  // The backup list: the date comes from the file name, also for a second
+  // export in the same second ("-2").
+  expectThat('Backups: date of a normal export', ctx.backupWhen('dop-config-20261213-000439.txt') === '2026-12-13 00:04:39', ctx.backupWhen('dop-config-20261213-000439.txt'));
+  expectThat('Backups: date of a second export in the same second', ctx.backupWhen('dop-config-20261213-000439-2.txt') === '2026-12-13 00:04:39', ctx.backupWhen('dop-config-20261213-000439-2.txt'));
+  expectThat('Backups: no date for another name', ctx.backupWhen('dop-config-x-2.txt') === '', ctx.backupWhen('dop-config-x-2.txt'));
+
   process.exit(failed ? 1 : 0);
 })();
