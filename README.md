@@ -237,6 +237,8 @@ To preview the result, use **Restore Original** in the WebUI. It pauses enforcem
 
 **Export Config** on the Runtime tab saves the config to `/sdcard/dop/dop-config-<date>.txt`, a folder on internal storage that a file manager can reach and a new ROM install keeps. The list under it shows every file there; tap **import** to load one back. Each line is checked like a tap in the WebUI: invalid lines, unknown keys and values this device cannot use (for example a mock location app that is not installed) are skipped and listed in the log. You can also copy a config file into `/sdcard/dop` yourself.
 
+Before it imports, the WebUI runs `service.sh --import <file> --dry-run`: the same checks as the import, nothing written, each change listed as `CHANGE=<setting>|<now>|<new>`, plus `sum=<sha256>` of the lines read. The confirm shows that list, and after OK the WebUI runs `service.sh --import <file> <sum>`, which applies nothing and answers `error=changed` when the file no longer gives those lines. Without `sha256sum` on the device the WebUI does not import. `--import <file>` without a sum imports as before.
+
 The **original** column on the Runtime tab shows the value each changed setting gets back. **New Snapshot** (under the actions) takes the current values as the new originals, for example when you want USB debugging to stay on after you remove the module. Settings the module has not changed yet are not affected; they are still saved right before the first change.
 
 ---

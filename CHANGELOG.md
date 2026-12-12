@@ -2,6 +2,34 @@
 
 All notable changes to Developer Options Persist are documented here.
 
+## Unreleased
+
+**Module**
+- Import first lists what a backup would change (the value now and the new one) and applies nothing before you confirm that list, also for a backup another app placed or edited in `/sdcard/dop`. `service.sh --import <file> --dry-run` gives the list and writes nothing.
+- Import applies only what its list showed: a backup changed while the list is open is not imported. The dry run answers `sum=<sha256>` of the lines it read, and `service.sh --import <file> <sum>` refuses with `error=changed` when they differ.
+- The import list is right for a custom list near its limit of 32, for a file that names one custom setting more than once, and for a custom value `-` or `skip`.
+- A setting value over several lines is shown on one line in the status and written to the log as one entry, so its lines can no longer pass for other status fields or log entries.
+- The status reads each setting directly instead of from the list of all settings, so a value over several lines can no longer show a missing setting as present, or a value as matching while the daemon cannot read it.
+- Two exports within the same second, or started at the same moment, are both saved under their own name (`dop-config-<date>-2.txt`). Before, the second replaced the first or failed.
+- Export no longer reports a short export file as saved, and names the folder it could not create.
+- Wireless debugging: a Wi-Fi network whose name holds the address of an allowed network, or a short part of one, is no longer taken for an allowed network. Android's network details are read the same in any field order, and a name that holds an address does not change the address shown.
+- `--wifi-pair-done` answers busy and keeps the pairing window while another apply is running, instead of answering done with Developer Options still shown. Pair without the Wireless debugging screen keeps the window in the same case.
+- A second Pair after a pairing window that ran out unclosed puts back the Developer Options state from before the first Pair, or the one set by hand since.
+- A pairing window that ran out is closed also when no setting is managed, and only by the check that hides Developer Options again, so they are not left shown.
+- The timed-check engine no longer reloads the config on every check while a pairing window is open.
+- After an unclean reboot whose daemon PID file names the boot script's own process, the boot still starts the daemon.
+- A short write of `module.prop` or of the mock location app scan (full storage) no longer replaces the old file.
+- Mock location app picker: an app whose package details did not answer during a scan is scanned again on the next look instead of being left out until it is updated.
+- A new custom setting no longer takes over the snapshot of a removed one with the same id when that snapshot cannot be cleared; the add fails instead.
+- The service log is kept near its 128 KB limit also while nothing needs correcting: the periodic full check trims it.
+
+**WebUI**
+- The import list names each setting like its card and says on, off, hidden, visible or not managed instead of 1, 0 or skip.
+- The log view takes a line's level (colour and filter) from the tag the line starts with, not from the same text inside a value.
+- Help: the file layout lists the export lock and the "no answer yet" mark of the mock app scan.
+
+---
+
 ## v13
 
 **Module**
