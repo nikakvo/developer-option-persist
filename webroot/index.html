@@ -1514,10 +1514,12 @@ async function doAction(type) {
                 out.rc === '0' ? 'ok' : 'err');
     } else if (type === 'restore') {
       out = parseKV(await svc('--restore', 60000));
-      showToast(out.rc === '0'
+      showToast(out.rc === '0' && +out.failed > 0
+        ? out.failed + ' value(s) could not be restored, see the log'
+        : out.rc === '0'
         ? (out.paused === '1' ? 'Restored · enforcement paused' : 'Original values restored')
         : (out.error === 'busy' ? 'Restore busy, try again' : 'No snapshot available'),
-                out.rc === '0' ? 'ok' : 'err');
+                out.rc === '0' && !(+out.failed > 0) ? 'ok' : 'err');
     }
   } catch (e) {
     showToast('Error: ' + (e.message || e), 'err');

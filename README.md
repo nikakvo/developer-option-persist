@@ -227,7 +227,7 @@ su -c 'sh /data/adb/modules/dev-options-persist/service.sh --clear-log'
 
 Removing the module puts back the settings it changed, with the value each one had right before the module first changed it: settings that did not exist are deleted again, properties that were unset are cleared, and the mock location app goes back to what it was (or none). Settings set to **not managed** (`skip`) are left exactly as they are. If the module hid Developer Options, they are made **visible** again, so you never end up with them hidden and no module to show them.
 
-`uninstall.sh` runs early in boot, before the settings service exists, so the settings part is repeated once the service answers.
+`uninstall.sh` runs early in boot, before the settings service exists, so the settings part is repeated once the service answers. Each value is read again after it is written. If the service never answers, or a value still does not go back after five tries, the saved values stay in `/data/adb/dev-options-persist/original` and `logs/uninstall.log` names what is missing.
 
 Exported configs in `/sdcard/dop` are kept, so you can import them after a reinstall or a new ROM. Delete the folder with a file manager if you no longer need them.
 

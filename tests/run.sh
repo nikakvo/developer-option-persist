@@ -40,6 +40,13 @@ mkdir -p "$B"
 cat >"$B/settings" <<'EOF'
 #!/bin/sh
 S="$FAKE/settings"
+# Like on Android: stdin goes to system_server, and SELinux does not let it
+# read files of /data/adb, so the call fails.
+case "$(readlink /proc/$$/fd/0 2>/dev/null)" in
+  "$DOP_DATA_DIR"/*) echo "cmd: Failure calling service settings: Failed transaction (2147483646)"; exit 2 ;;
+esac
+# refuse: names whose writes fail
+if [ "$1" != get ] && [ -f "$FAKE/refuse" ] && grep -qx -- "$3" "$FAKE/refuse"; then exit 2; fi
 case "$1" in
   get) if [ -f "$S/$2/$3" ]; then cat "$S/$2/$3"; else echo null; fi ;;
   put) mkdir -p "$S/$2" && printf '%s\n' "$4" >"$S/$2/$3"
@@ -75,6 +82,11 @@ EOF
 cat >"$B/appops" <<'EOF'
 #!/bin/sh
 A="$FAKE/appops"
+# Like on Android: stdin goes to system_server, and SELinux does not let it
+# read files of /data/adb, so the call fails.
+case "$(readlink /proc/$$/fd/0 2>/dev/null)" in
+  "$DOP_DATA_DIR"/*) echo "cmd: Failure calling service appops: Failed transaction (2147483646)"; exit 2 ;;
+esac
 mkdir -p "$A"
 case "$1" in
   query-op)
@@ -893,6 +905,123 @@ while [ -d "$DOP_DATA_DIR" ] && [ "$_i" -lt 50 ]; do
 done
 check "uninstall.sh: adb_enabled restored" test "$(sget global adb_enabled)" = 0
 check "uninstall.sh: data directory removed" test ! -d "$DOP_DATA_DIR"
+
+# A refused write: the other settings go back, the snapshot stays (the wait
+# between the tries is shortened).
+newcase uninstall-refused
+svc --config adb_enabled 1 >/dev/null
+svc --config development_settings_enabled 0 >/dev/null
+sed 's/sleep 5$/sleep 0.1/' "$M/uninstall.sh" >"$M/u.sh"
+echo adb_enabled >"$FAKE/refuse"
+sh "$M/u.sh" >/dev/null 2>&1
+_i=0
+while ! grep -q 'snapshot kept' "$DOP_DATA_DIR/logs/uninstall.log" 2>/dev/null && [ "$_i" -lt 50 ]; do
+  sleep 0.2
+  _i=$((_i + 1))
+done
+check "uninstall.sh, one write refused: snapshot kept, the setting named" eval 'has "$DOP_DATA_DIR/original" adb_enabled=0 && grep -q "not restored: global/adb_enabled - snapshot kept" "$DOP_DATA_DIR/logs/uninstall.log"'
+check "uninstall.sh, one write refused: the others are put back" test "$(sget global development_settings_enabled)" = 1
+
+newcase restore-refused
+svc --config adb_enabled 1 >/dev/null
+svc --config development_settings_enabled 0 >/dev/null
+echo adb_enabled >"$FAKE/refuse"
+OUT=$(svc --restore)
+check "--restore, one write refused: counted as failed, not as restored" eval 'outhas rc=0 && outhas restored=1 && outhas failed=1'
+check "--restore, one write refused: logged" grep -q "ERROR.*adb_enabled could not be put back" "$DOP_DATA_DIR/logs/service.log"
+
+# The mock app from before was uninstalled in the meantime.
+for _way in restore uninstall; do
+  newcase "mock-gone-$_way"
+  : >"$FAKE/pkgs/com.example.new"
+  : >"$FAKE/pkgs/com.example.old"
+  mkdir -p "$FAKE/appops"
+  : >"$FAKE/appops/com.example.old"
+  svc --config mock_location_app com.example.new >/dev/null
+  rm -f "$FAKE/pkgs/com.example.old"
+  if [ "$_way" = restore ]; then
+    OUT=$(svc --restore)
+    check "--restore, old mock app uninstalled: no mock app, no failure" eval 'outhas failed=0 && test ! -f "$FAKE/appops/com.example.new"'
+  else
+    # Android refuses the app op for a missing package
+    sed 's/^  set) /  set) [ -f "$FAKE\/pkgs\/$2" ] || exit 255; /' "$B/appops" >"$C/appops"
+    chmod 755 "$C/appops"
+    PATH="$C:$PATH" sh "$M/uninstall.sh" >/dev/null 2>&1
+    _i=0
+    while [ -d "$DOP_DATA_DIR" ] && [ "$_i" -lt 50 ]; do
+      sleep 0.2
+      _i=$((_i + 1))
+    done
+    check "uninstall.sh, old mock app uninstalled: no mock app, data directory removed" eval 'test ! -f "$FAKE/appops/com.example.new" && test ! -d "$DOP_DATA_DIR"'
+  fi
+done
+
+# Started with a file of the data directory as stdin.
+newcase stdin
+svc --config adb_enabled 1 >/dev/null
+echo 0 >"$FAKE/settings/global/adb_enabled"
+OUT=$(sh "$M/service.sh" --apply <"$DOP_DATA_DIR/config" 2>&1)
+check "service.sh does not hand its stdin to settings" outhas applied=1
+
+# ensure_config: hand-edited lines with blanks are not overruled by defaults.
+newcase config-blanks
+mkdir -p "$DOP_DATA_DIR"
+printf 'profile = fast\n log_level =2\nengine\t= poll\nmock_location_app = com.example.mock\n' >"$DOP_DATA_DIR/config"
+cp "$DOP_DATA_DIR/config" "$C/before"
+OUT=$(MODDIR="$M" sh -c '. "$MODDIR/sh/common.sh"; ensure_config; load_config; echo "$CFG_profile $CFG_log_level $CFG_engine $CFG_mock_location_app"' 2>&1)
+check "hand-edited lines with blanks: kept at boot" eval 'outhas "fast 2 poll com.example.mock" && cmp -s "$C/before" "$DOP_DATA_DIR/config"'
+
+# A config change that check_keys read before the daemon handled its event.
+newcase config-seen-early
+svc --config adb_enabled 1 >/dev/null
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+load_config
+apply_profile
+ACTIVE_ENGINE=$CFG_engine ACTIVE_WIFI=$CFG_adb_wifi_enabled RESELECT=0 WIFI_ARM=0
+write_cfg engine poll
+write_cfg adb_wifi_enabled 1
+load_config
+on_config_change
+echo "reselect=$RESELECT arm=$WIFI_ARM"
+RESELECT=0 WIFI_ARM=0 ACTIVE_ENGINE=$CFG_engine
+on_config_change
+echo "again=$RESELECT arm=$WIFI_ARM"' "$M/service.sh" 2>&1)
+check "config read early by a check: engine switched, wireless debugging armed" outhas "reselect=1 arm=1"
+check "config event without a change: neither" outhas "again=0 arm=0"
+
+# A drop and reconnect between two looks: only the change counter shows it.
+newcase wifi-quick-drop
+wifi up aa:bb:cc:00:11:22
+echo 2 >"$FAKE/sys/net/wlan0/carrier_changes"
+svc --config adb_wifi_enabled 1 >/dev/null
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+load_config
+WIFI_ARM=0
+wifi_watch
+echo "first=$WIFI_ARM"
+wifi_watch
+echo "same=$WIFI_ARM"
+echo 4 >"$FAKE/sys/net/wlan0/carrier_changes"
+wifi_watch
+echo "drop=$WIFI_ARM due=$((WIFI_DUE_AT - NOW))"' "$M/service.sh" 2>&1)
+check "wifi: daemon start and an unchanged link do not arm" eval 'outhas first=0 && outhas same=0'
+check "wifi: quick drop and reconnect - armed, check due in 5 s" outhas "drop=1 due=5"
+
+# Android turns it off while still connecting: first a warning, then an error.
+newcase wifi-first-try
+wifi up aa:bb:cc:00:11:22
+echo adb_wifi_enabled >"$FAKE/refuse"
+echo 0 >"$FAKE/settings/global/adb_wifi_enabled"
+mkdir -p "$DOP_DATA_DIR"
+echo adb_wifi_enabled=1 >"$DOP_DATA_DIR/config"
+OUT=$(sh -c 'set -- --status; . "$0" >/dev/null
+load_config
+check_keys adb_wifi_enabled
+echo "one=$RES_adb_wifi_enabled retry=$WIFI_RETRY errors=$(grep -c ERROR "$LOG_FILE")"
+check_keys adb_wifi_enabled
+echo "two=$RES_adb_wifi_enabled errors=$(grep -c ERROR "$LOG_FILE")"' "$M/service.sh" 2>&1)
+check "wifi: first try did not hold - warning, looked at again" outhas "one=ok retry=1 errors=0"
+check "wifi: second try did not hold - error" outhas "two=fail errors=1"
 
 # -- More cases --
 # A short write that printf does not report (lossy, above) must not replace

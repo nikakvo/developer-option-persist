@@ -38,6 +38,10 @@ if [ -z "$BB_ASH_VERSION" ] && [ -z "$DOP_REEXEC" ]; then
   unset _bb
 fi
 
+# No command here reads stdin, but `settings`, `appops` and `pm` hand it to
+# system_server: a file there that SELinux keeps from it makes them fail.
+exec </dev/null
+
 MODDIR="${0%/*}"
 case "$MODDIR" in
   '' | "$0" | .) MODDIR="/data/adb/modules/dev-options-persist" ;;
@@ -119,6 +123,7 @@ check_keys() {
   for _ck_k in $1; do
     eval "_ck_want=\$CFG_$_ck_k"
     _ck_cfg=$_ck_want
+    _ck_net=0
     # Pairing window open: Developer Options stay shown.
     if [ "$_ck_k" = development_settings_enabled ] && [ -f "$PAIR_FILE" ]; then
       eval "RES_$_ck_k=ok"
@@ -209,6 +214,7 @@ check_keys() {
       fi
       WIFI_TRIES=$((WIFI_TRIES + 1))
       _ck_want=1
+      _ck_net=1
     fi
     if [ "$LIVE" = "$_ck_want" ]; then
       eval "RES_$_ck_k=ok"
@@ -301,6 +307,15 @@ check_keys() {
         eval "RES_$_ck_k=unread"
         continue
       fi
+      # Android may turn wireless debugging off again while it is still
+      # connecting (right after boot). The first time is no error; the
+      # daemon looks again WIFI_POLL seconds later.
+      if [ "$_ck_net" -eq 1 ] && [ "$WIFI_TRIES" -lt 2 ]; then
+        log_warn "Wireless debugging did not stay on (first try after this connect)"
+        WIFI_RETRY=1
+        eval "RES_$_ck_k=ok"
+        continue
+      fi
       # Logged once per failure streak, not on every retry.
       [ "$_ck_prev" = fail ] ||
         log_error "$_ck_k could not be set to $_ck_want (still ${LIVE:-<unset>})"
@@ -315,7 +330,7 @@ check_keys() {
     log_rotate
   fi
   refresh_status
-  unset _ck_k _ck_want _ck_prev _ck_old _ck_need _ck_fresh _ck_cfg _ck_now
+  unset _ck_k _ck_want _ck_prev _ck_old _ck_need _ck_fresh _ck_cfg _ck_now _ck_net
   return 0
 }
 
@@ -379,12 +394,13 @@ apply_profile() {
 }
 
 # on_config_change - reload, then re-check everything against the new values.
+# What changed is told from what the daemon runs with (ACTIVE_*), not from
+# CFG_*: check_keys may have read the new file already.
 on_config_change() {
-  _occ_engine=$CFG_engine
-  _occ_wifi=$CFG_adb_wifi_enabled
   load_config warn
   # Choosing wireless debugging counts as a connect: on now if trusted.
-  [ "$CFG_adb_wifi_enabled" = 1 ] && [ "$_occ_wifi" != 1 ] && wifi_arm
+  [ "$CFG_adb_wifi_enabled" = 1 ] && [ "$ACTIVE_WIFI" != 1 ] && wifi_arm
+  ACTIVE_WIFI=$CFG_adb_wifi_enabled
   log_debug "Config reloaded"
   if [ "$CFG_profile" != "$ACTIVE_PROFILE" ]; then
     apply_profile
@@ -393,13 +409,12 @@ on_config_change() {
     write_state "PROFILE=$CFG_profile"
     log_info "Profile is now $CFG_profile"
   fi
-  if [ "$CFG_engine" != "$_occ_engine" ]; then
+  if [ "$CFG_engine" != "$ACTIVE_ENGINE" ]; then
     log_info "Engine setting changed to $CFG_engine - switching"
     RESELECT=1
   fi
   DG=1 DS=1 DP=1 DA=1
   DUE_G=0 DUE_S=0 DUE_P=0 DUE_A=0
-  unset _occ_engine _occ_wifi
 }
 
 # usb_watch - with adb_enabled=usb, a cable change makes the global keys due
@@ -476,23 +491,27 @@ wifi_arm() {
 
 # wifi_watch - with adb_wifi_enabled=1, the Wi-Fi interface coming up makes
 # the global keys due a few seconds later (Android first finishes the
-# connect). Builtins only; called on every pass of the daemon loop.
+# connect). A drop and reconnect between two looks shows in the link's change
+# counter. Builtins only; called on every pass of the daemon loop.
 WIFI_UP_LAST=""
+WIFI_CHG_LAST=""
 WIFI_DUE_AT=0
 wifi_watch() {
   if [ "$CFG_adb_wifi_enabled" != 1 ]; then
-    WIFI_UP_LAST="" WIFI_DUE_AT=0 WIFI_RETRY=0
+    WIFI_UP_LAST="" WIFI_CHG_LAST="" WIFI_DUE_AT=0 WIFI_RETRY=0
     return 0
   fi
   if wifi_up; then _ww=1; else _ww=0; fi
   now_up
-  if [ "$_ww" != "$WIFI_UP_LAST" ]; then
+  wifi_changes
+  if [ "$_ww" != "$WIFI_UP_LAST" ] || [ "$WIFI_CHG" != "$WIFI_CHG_LAST" ]; then
     if [ "$_ww" = 1 ] && [ -n "$WIFI_UP_LAST" ]; then
       log_debug "Wi-Fi connected"
       wifi_arm
       WIFI_DUE_AT=$((NOW + 5))
     fi
     WIFI_UP_LAST=$_ww
+    WIFI_CHG_LAST=$WIFI_CHG
   fi
   if [ "$WIFI_RETRY" -eq 1 ]; then
     WIFI_RETRY=0
@@ -787,6 +806,7 @@ daemon_main() {
 
   load_config warn
   apply_profile
+  ACTIVE_WIFI=$CFG_adb_wifi_enabled
   write_state "DAEMON=running" "DAEMON_PID=$$" "STARTED=$(date +%s)" \
     "PROFILE=$CFG_profile" "WATCHER_PID=0" "PAUSED=0"
   log_sep "Daemon started (pid $$, profile $CFG_profile, engine $CFG_engine)"
@@ -803,6 +823,7 @@ daemon_main() {
 
   while :; do
     RESELECT=0
+    ACTIVE_ENGINE=$CFG_engine
     _dm_rc=2
     if [ "$CFG_engine" = auto ] && [ -n "$CMD_INOTIFYD" ] &&
       [ -d "$SETTINGS_DIR" ] && [ -d "$PROP_DIR" ]; then
@@ -871,7 +892,9 @@ cmd_restore() {
     write_state "PAUSED=1"
     log_info "Enforcement paused - press Apply Now or reboot to resume"
   fi
+  [ "$RESTORE_FAILED" -eq 0 ] || log_error "Restore: $RESTORE_FAILED setting(s) could not be put back"
   echo "restored=$RESTORED"
+  echo "failed=$RESTORE_FAILED"
   echo "paused=$_cr_paused"
   echo "rc=0"
   unset _cr_paused

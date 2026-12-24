@@ -135,6 +135,8 @@ function customForm(kind, target, value) {
     'Restored · enforcement paused', 'ok');
   await expectToast('Restore Original: restored without a daemon', { '--restore': 'restored=2\npaused=0\nrc=0\n' }, restore,
     'Original values restored', 'ok');
+  await expectToast('Restore Original: one value refused', { '--restore': 'restored=1\nfailed=1\npaused=1\nrc=0\n' }, restore,
+    '1 value(s) could not be restored, see the log', 'err');
   const restart = () => ctx.doAction('daemon');
   await expectToast('Restart Daemon: restarted', { '--daemon-stop': 'daemon=stopped\nrc=0\n', '--daemon-start': 'daemon=started\nrc=0\n' },
     restart, 'Daemon restarted', 'ok');

@@ -432,7 +432,7 @@ engine=auto</pre>
   <p>Puts those values back and <strong>pauses enforcement</strong>, because a running daemon would otherwise reapply your config within a second. Apply Now, Restart Daemon or a reboot resumes it.</p>
 
   <h3>Uninstall</h3>
-  <p>Removing the module puts the values back automatically: settings that did not exist are deleted again and properties that were unset are cleared. Because <code>uninstall.sh</code> runs early in boot, before the settings service exists, the settings part is repeated once the service answers, and only then is the data directory removed. If the service never answers, the saved values are kept in <code>/data/adb/dev-options-persist/original</code>.</p>
+  <p>Removing the module puts the values back automatically: settings that did not exist are deleted again and properties that were unset are cleared. Because <code>uninstall.sh</code> runs early in boot, before the settings service exists, the settings part is repeated once the service answers, and only then is the data directory removed. Each value is read again after it is written. If the service never answers, or a value still does not go back after five tries, the saved values are kept in <code>/data/adb/dev-options-persist/original</code> and <code>logs/uninstall.log</code> names what is missing.</p>
   <div class="note warn">
     If the module hid Developer Options, they are made <strong>visible</strong> again, so they never stay hidden with no module left to show them.
   </div>
@@ -486,7 +486,7 @@ engine=auto</pre>
 ├── managed           <span class="cm">settings the module has changed</span>
 ├── original          <span class="cm">values from right before the first change</span>
 ├── logs/service.log  <span class="cm">rotates at 128 KB</span>
-├── logs/uninstall.log  <span class="cm">what uninstall did; kept with the saved values if the settings service never answered</span>
+├── logs/uninstall.log  <span class="cm">what uninstall did; kept with the saved values if not everything could be put back</span>
 └── run/              <span class="cm">runtime only</span>
     ├── state         <span class="cm">counters, engine, pids</span>
     ├── daemon.pid    <span class="cm">cleared on boot</span>

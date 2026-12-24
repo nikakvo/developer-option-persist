@@ -20,6 +20,12 @@ LOG_FILE="$DATA_DIR/logs/uninstall.log"
 
 mkdir -p "$DATA_DIR/logs" 2>/dev/null
 
+# `settings`, `appops` and `pm` hand their stdin to system_server, and SELinux
+# does not let it read files of /data/adb: with such a file as stdin the whole
+# call fails. So stdin is /dev/null here, and a file is read on another fd
+# where commands run inside the loop.
+exec </dev/null
+
 ulog() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >>"$LOG_FILE" 2>/dev/null
 }
@@ -48,14 +54,48 @@ settings_ready() {
   return 1
 }
 
-# restore_mock <pkg[,pkg]|none> - the mock location app from before install.
-restore_mock() {
+# put_back <ns> <name> <value|null> - writes one setting (null: deletes it)
+# and reads it again. What counts is the value that is there afterwards.
+put_back() {
+  if [ "$3" = null ]; then
+    settings delete "$1" "$2" >/dev/null 2>&1
+  else
+    settings put "$1" "$2" "$3" >/dev/null 2>&1
+  fi
+  if [ "$(settings get "$1" "$2" 2>/dev/null)" = "$3" ]; then
+    if [ "$3" = null ]; then ulog "restored $1/$2 (deleted)"; else ulog "restored $1/$2=$3"; fi
+    return 0
+  fi
+  FAILED="$FAILED $1/$2"
+  return 1
+}
+
+# put_back_prop <name> <value> - the same for a property (empty: unset).
+put_back_prop() {
+  setprop "$1" "$2" 2>/dev/null
+  if [ "$(getprop "$1" 2>/dev/null)" = "$2" ]; then
+    ulog "restored $1=${2:-<unset>}"
+    return 0
+  fi
+  FAILED="$FAILED $1"
+  return 1
+}
+
+# mock_now - the mock location apps right now, one per line, into cur.
+# Returns 1 if the AppOps service did not answer.
+mock_now() {
   cur=$(appops query-op android:mock_location allow 2>&1)
   case "$cur" in *Failure* | *Exception*) return 1 ;; esac
   # "rror" is error text only outside a package name (com.example.mirror).
   for p in $cur; do
     case "$p" in *Error) return 1 ;; *.*[A-Za-z0-9]) ;; *rror*) return 1 ;; esac
   done
+  return 0
+}
+
+# restore_mock <pkg[,pkg]|none> - the mock location app from before install.
+restore_mock() {
+  mock_now || return 1
   for p in $cur; do
     case "$p" in *.*[A-Za-z0-9]) ;; *) continue ;; esac
     case ",$1," in
@@ -63,11 +103,31 @@ restore_mock() {
       *) appops set "$p" android:mock_location deny >/dev/null 2>&1 ;;
     esac
   done
+  old_ifs=$IFS
   if [ "$1" != none ]; then
-    old_ifs=$IFS
     IFS=,
     for p in $1; do
       appops set "$p" android:mock_location allow >/dev/null 2>&1
+    done
+    IFS=$old_ifs
+  fi
+  # Read again: nobody else holds it, and the app from before does (unless
+  # it was uninstalled since).
+  mock_now || return 1
+  have=","
+  for p in $cur; do
+    case "$p" in *.*[A-Za-z0-9]) ;; *) continue ;; esac
+    have="$have$p,"
+    case ",$1," in *",$p,"*) ;; *) return 1 ;; esac
+  done
+  if [ "$1" != none ]; then
+    IFS=,
+    for p in $1; do
+      case "$have" in *",$p,"*) continue ;; esac
+      if [ -n "$(pm path "$p" 2>/dev/null)" ] || [ -z "$(pm path android 2>/dev/null)" ]; then
+        IFS=$old_ifs
+        return 1
+      fi
     done
     IFS=$old_ifs
   fi
@@ -102,14 +162,17 @@ custom_where() {
   return 1
 }
 
+# restore - puts everything back. FAILED: what did not take its value.
+FAILED=""
 restore() {
+  FAILED=""
   if [ ! -f "$ORIGINAL_FILE" ]; then
     restorable development_settings_enabled || return 0
-    settings put global development_settings_enabled 1 >/dev/null 2>&1 &&
+    put_back global development_settings_enabled 1 &&
       ulog "no snapshot - made Developer Options visible again"
     return 0
   fi
-  while IFS='=' read -r k v; do
+  while IFS='=' read -r k v <&3 || [ -n "$k" ]; do
     v=${v%"$(printf '\r')"}
     # Where each key lives (same table as key_info in sh/common.sh).
     case "$k" in
@@ -134,13 +197,8 @@ restore() {
         esac
         restorable "$k" || continue
         case "$ns" in
-          prop) setprop "$t" "$v" 2>/dev/null && ulog "restored $t=${v:-<unset>}" ;;
-          *)
-            if [ "$v" = null ]; then
-              settings delete "$ns" "$t" >/dev/null 2>&1 && ulog "restored $ns/$t (deleted)"
-            elif [ -n "$v" ]; then
-              settings put "$ns" "$t" "$v" >/dev/null 2>&1 && ulog "restored $ns/$t=$v"
-            fi ;;
+          prop) put_back_prop "$t" "$v" ;;
+          *) [ -n "$v" ] && put_back "$ns" "$t" "$v" ;;
         esac
         continue ;;
       *) continue ;;
@@ -159,18 +217,11 @@ restore() {
       case "$v" in 0 | null) v=1 ;; esac
     fi
     case "$ns" in
-      global | secure)
-        if [ "$v" = null ]; then
-          settings delete "$ns" "$t" >/dev/null 2>&1 && ulog "restored $ns/$t (deleted)"
-        else
-          settings put "$ns" "$t" "$v" >/dev/null 2>&1 && ulog "restored $ns/$t=$v"
-        fi ;;
-      prop)
-        setprop "$t" "$v" 2>/dev/null && ulog "restored $t=${v:-<unset>}" ;;
-      appop)
-        restore_mock "$v" ;;
+      global | secure) put_back "$ns" "$t" "$v" ;;
+      prop) put_back_prop "$t" "$v" ;;
+      appop) restore_mock "$v" || FAILED="$FAILED mock_location_app" ;;
     esac
-  done <"$ORIGINAL_FILE"
+  done 3<"$ORIGINAL_FILE"
 }
 
 # Properties can be restored right away. uninstall.sh usually runs early in
@@ -181,7 +232,8 @@ restore
 
 # The first boot after an OTA can take several minutes (apps are optimized),
 # so the wait is long. If the settings service still never answers, the
-# snapshot is kept: the values can then be put back by hand from it.
+# snapshot is kept: the values can then be put back by hand from it. The same
+# when a value still did not take after several tries.
 (
   i=0
   while [ "$i" -lt 900 ]; do
@@ -190,9 +242,17 @@ restore
     i=$((i + 2))
   done
   if settings_ready; then
-    restore
-    ulog "uninstall cleanup finished"
-    rm -rf "$DATA_DIR" 2>/dev/null
+    i=1
+    while restore; [ -n "$FAILED" ] && [ "$i" -lt 5 ]; do
+      sleep 5
+      i=$((i + 1))
+    done
+    if [ -n "$FAILED" ]; then
+      ulog "not restored:$FAILED - snapshot kept in $ORIGINAL_FILE"
+    else
+      ulog "uninstall cleanup finished"
+      rm -rf "$DATA_DIR" 2>/dev/null
+    fi
   else
     ulog "settings service never answered - settings not restored; snapshot kept in $ORIGINAL_FILE"
   fi

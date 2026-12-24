@@ -2,6 +2,23 @@
 
 All notable changes to Developer Options Persist are documented here.
 
+## v15
+
+**Module**
+- Uninstall puts the settings back again. On the test phone Android refused every write uninstall made to settings and to the mock location app, so Developer Options stayed hidden and the other settings kept the module's values (only `persist.*` properties went back).
+- Uninstall reads each value again after writing it and tries up to five times. If one still does not go back, the saved values are kept and `uninstall.log` names the setting.
+- Restore Original counts and logs a setting that could not be put back instead of reporting it as restored. If the mock location app from before was uninstalled in the meantime, no app is left selected.
+- Wireless debugging comes back also after a Wi-Fi drop so short that the module did not see it.
+- Wireless debugging that does not stay on at the first try after a connect is a warning in the log, not an error.
+- A hand-edited config line with blanks (`profile = fast`) is no longer reset to the default at boot.
+- A changed engine setting always takes effect, also when several settings change at once, for example during an import.
+
+**WebUI**
+- Restore Original says when a value could not be restored.
+- Help: what uninstall does when a value does not go back.
+
+---
+
 ## v14
 
 **Module**

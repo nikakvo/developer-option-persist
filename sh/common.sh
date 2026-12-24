@@ -446,6 +446,15 @@ wifi_up() {
   [ "$_wu" = up ]
 }
 
+# wifi_changes - how often the Wi-Fi link went up or down since boot, into
+# WIFI_CHG (empty when the kernel does not show it). Builtins only.
+wifi_changes() {
+  WIFI_CHG=""
+  [ -r "$SYSFS_CLASS/net/$WIFI_IF/carrier_changes" ] &&
+    read -r WIFI_CHG <"$SYSFS_CLASS/net/$WIFI_IF/carrier_changes" 2>/dev/null
+  return 0
+}
+
 # wifi_net - the Wi-Fi network right now: WIFI_NET = trusted (Android allows
 # wireless debugging on it without asking), untrusted, none (not connected)
 # or unknown (the Wi-Fi service did not answer); WIFI_BSSID, WIFI_IP.
@@ -1089,11 +1098,13 @@ ensure_config() {
   # A hand-edited file may end without a newline: a line added below would
   # join its last line and make that value invalid.
   [ -n "$(tail -c 1 "$CONFIG_FILE" 2>/dev/null)" ] && echo >>"$CONFIG_FILE"
-  grep -q '^profile=' "$CONFIG_FILE" || echo "profile=balanced" >>"$CONFIG_FILE"
-  grep -q '^log_level=' "$CONFIG_FILE" || echo "log_level=1" >>"$CONFIG_FILE"
-  grep -q '^engine=' "$CONFIG_FILE" || echo "engine=auto" >>"$CONFIG_FILE"
-  grep -q '^mock_location_app=' "$CONFIG_FILE" ||
-    echo "mock_location_app=skip" >>"$CONFIG_FILE"
+  # Blanks around the name are allowed, as in load_config: a line added below
+  # is the last one, so it would win over a "profile = fast" it missed.
+  for _ec_l in profile=balanced log_level=1 engine=auto mock_location_app=skip; do
+    grep -q "^[[:space:]]*${_ec_l%%=*}[[:space:]]*=" "$CONFIG_FILE" ||
+      echo "$_ec_l" >>"$CONFIG_FILE"
+  done
+  unset _ec_l
   chmod 600 "$CONFIG_FILE" 2>/dev/null
   return 0
 }
@@ -1492,10 +1503,12 @@ restorable() {
 }
 
 # restore_originals - shared by --restore. uninstall.sh carries its own copy
-# of the same rules because it must work without this file.
+# of the same rules because it must work without this file. Sets RESTORED and
+# RESTORE_FAILED (writes the system refused).
 restore_originals() {
   [ -f "$ORIGINAL_FILE" ] || return 1
   RESTORED=0
+  RESTORE_FAILED=0
   for _ro_k in $KEYS; do
     restorable "$_ro_k" || continue
     grep -q "^$_ro_k=" "$ORIGINAL_FILE" 2>/dev/null || continue
@@ -1530,7 +1543,17 @@ restore_originals() {
     if [ "$_ro_k" = development_settings_enabled ]; then
       case "$_ro_v" in 0 | null) _ro_v=1 ;; esac
     fi
-    set_raw "$_ro_k" "$_ro_v"
+    # A mock app from before that was uninstalled since cannot be put back.
+    if ! set_raw "$_ro_k" "$_ro_v"; then
+      if [ "$KIND" = appop ] && [ "$(pkg_state "$_ro_v")" = missing ]; then
+        set_raw "$_ro_k" none
+        log_info "restore: $_ro_v is no longer installed - no mock location app"
+        continue
+      fi
+      log_error "restore: $_ro_k could not be put back"
+      RESTORE_FAILED=$((RESTORE_FAILED + 1))
+      continue
+    fi
     case "$_ro_v" in
       null) log_info "restored $_ro_k (removed - it did not exist before)" ;;
       '') log_info "restored $_ro_k (cleared - it was unset before)" ;;
